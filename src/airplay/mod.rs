@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod events;
 pub mod pairing;
 pub mod receiver;
 pub mod server;

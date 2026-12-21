@@ -141,16 +141,23 @@ fn main() -> ExitCode {
     };
     eprintln!("AirPlay speaker {name} on port {port}");
 
+    let server = Arc::new(Server::new(receiver, player));
+    let sender_events = server.events().clone();
     std::thread::spawn(move || {
         for event in events {
             match event {
                 Event::Volume {
                     volume,
                     ours: false,
-                } => eprintln!(
-                    "device volume changed to {:.1} dB",
-                    airplay_db(volume.level, volume.muted)
-                ),
+                } => {
+                    eprintln!(
+                        "device volume changed to {:.1} dB",
+                        airplay_db(volume.level, volume.muted)
+                    );
+                    if !volume.muted {
+                        sender_events.set_volume(volume.level);
+                    }
+                }
                 Event::App(app) => eprintln!("Cast app: {app:?}"),
                 Event::Closed => {
                     eprintln!("Cast connection closed");
@@ -161,7 +168,7 @@ fn main() -> ExitCode {
         }
     });
 
-    if let Err(e) = Server::new(receiver, player).serve(listener) {
+    if let Err(e) = server.serve(listener) {
         eprintln!("AirPlay server stopped: {e}");
         return ExitCode::FAILURE;
     }

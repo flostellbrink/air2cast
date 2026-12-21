@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::audio::{BufferedFramer, Decryptor, Encoding};
+use super::events::Events;
 use super::pairing::{
     Channel, ChannelCipher, Controllers, PairSetup, PairVerify, Rejection,
 };
@@ -26,6 +27,7 @@ const PAIRING_PIN: &str = "3939";
 pub struct Server {
     receiver: Arc<Receiver>,
     player: Player,
+    events: Events,
 }
 
 /// AirPlay volume (-30 dB to 0 dB, -144 for mute) to Cast volume.
@@ -47,12 +49,21 @@ pub fn airplay_db(level: f64, muted: bool) -> f64 {
 
 impl Server {
     pub fn new(receiver: Arc<Receiver>, player: Player) -> Self {
-        Self { receiver, player }
+        Self {
+            receiver,
+            player,
+            events: Events::new(),
+        }
+    }
+
+    /// The event channel to the active sender.
+    pub fn events(&self) -> &Events {
+        &self.events
     }
 
     /// Accepts RTSP connections until the listener fails.
-    pub fn serve(self, listener: TcpListener) -> io::Result<()> {
-        let server = Arc::new(self);
+    pub fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        let server = self;
         loop {
             let (sock, peer) = listener.accept()?;
             let server = server.clone();
@@ -222,6 +233,9 @@ impl Server {
 
     fn set_volume(&self, db: f64) {
         let device = self.player.device();
+        if let Some(level) = cast_level(db) {
+            self.events.sender_volume(level);
+        }
         let result = match cast_level(db) {
             None => device.set_muted(true),
             Some(level) => {
@@ -242,11 +256,21 @@ impl Server {
         let Some(streams) = body.get("streams").and_then(Value::as_array) else {
             let listener = TcpListener::bind(("0.0.0.0", 0))?;
             let event_port = listener.local_addr()?.port();
+            let events = self.events.clone();
+            let secret = conn.secret.clone();
             std::thread::Builder::new()
                 .name("events".into())
                 .spawn(move || {
-                    if let Ok((sock, _)) = listener.accept() {
-                        drain(sock);
+                    let Ok((sock, _)) = listener.accept() else {
+                        return;
+                    };
+                    match secret {
+                        Some(secret) => {
+                            if let Err(e) = events.attach(sock, &secret) {
+                                log::info(&format!("event channel failed: {e}"));
+                            }
+                        }
+                        None => drain(sock),
                     }
                 })?;
             return Ok(Value::from([

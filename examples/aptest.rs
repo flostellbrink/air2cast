@@ -77,6 +77,33 @@ impl Control {
     }
 }
 
+/// Prints each command that the receiver sends on the event channel and
+/// answers it with 200.
+fn print_events(mut sock: TcpStream, secret: &[u8]) {
+    let mut cipher = ChannelCipher::controller(Channel::Events, secret);
+    let mut buf = Vec::new();
+    let mut plain = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = sock.read(&mut chunk) {
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        while let Ok(Some(pt)) = cipher.decrypt(&mut buf) {
+            plain.extend_from_slice(&pt);
+        }
+        while let Ok(Some((req, used))) = rtsp::parse_request(&plain) {
+            plain.drain(..used);
+            let body = plist::from_bytes(&req.body).ok();
+            println!("event {:.4} {} {} {body:?}", unix(), req.method, req.uri);
+            let resp = Response::for_request(&req, 200).to_bytes();
+            if sock.write_all(&cipher.encrypt(&resp)).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 fn adts_frames(data: &[u8]) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     let mut i = 0;
@@ -147,7 +174,9 @@ fn main() {
     );
     let event_port = session.get("eventPort").and_then(Value::as_u64).unwrap();
     let host = addr.rsplit_once(':').unwrap().0.to_owned();
-    let _events = TcpStream::connect((host.as_str(), event_port as u16)).unwrap();
+    let events = TcpStream::connect((host.as_str(), event_port as u16)).unwrap();
+    let event_secret = secret.clone();
+    std::thread::spawn(move || print_events(events, &event_secret));
 
     let key = [0x3cu8; 32];
     let stream = ctl.plist(
