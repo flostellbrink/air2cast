@@ -224,7 +224,6 @@ impl Server {
     }
 }
 
-#[cfg(test)]
 pub(super) struct Client {
     group: Group,
     user: Vec<u8>,
@@ -233,14 +232,12 @@ pub(super) struct Client {
     public: Vec<u8>,
 }
 
-#[cfg(test)]
 pub(super) struct ClientSession {
     pub key: Vec<u8>,
     pub proof: Vec<u8>,
     pub expected_server_proof: Vec<u8>,
 }
 
-#[cfg(test)]
 impl Client {
     pub fn new(group: Group, user: &[u8], password: &[u8], secret: &[u8]) -> Self {
         let secret = exponent(secret);

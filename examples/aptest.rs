@@ -1,0 +1,241 @@
+//! Test AirPlay 2 sender: pairs transiently with a receiver, sets up a
+//! buffered AAC stream, sends the frames of an ADTS file and starts play.
+//!
+//! usage: aptest <host:port> <file.aac> <sample-rate> <seconds>
+//! Prints the Unix time of the play command. Frame 0 of the file is due at
+//! that moment.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use air2cast::airplay::pairing::{Channel, ChannelCipher, TransientClient};
+use air2cast::plist::{self, Value};
+use air2cast::rtsp::{self, Request, Response};
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+
+fn unix() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+struct Control {
+    sock: TcpStream,
+    cipher: Option<ChannelCipher>,
+    cseq: u32,
+    buf: Vec<u8>,
+    plain: Vec<u8>,
+}
+
+impl Control {
+    fn call(&mut self, method: &str, uri: &str, ctype: &str, body: Vec<u8>) -> Response {
+        self.cseq += 1;
+        let mut req = Request::new(method, uri);
+        req.headers.set("CSeq", self.cseq.to_string());
+        req.headers.set("User-Agent", "AirPlay/900.0");
+        if !body.is_empty() {
+            req.headers.set("Content-Type", ctype);
+        }
+        req.body = body;
+        let bytes = req.to_bytes();
+        let bytes = match &mut self.cipher {
+            Some(c) => c.encrypt(&bytes),
+            None => bytes,
+        };
+        self.sock.write_all(&bytes).unwrap();
+        let mut chunk = [0u8; 16384];
+        loop {
+            if let Some((resp, used)) = rtsp::parse_response(&self.plain).unwrap() {
+                self.plain.drain(..used);
+                return resp;
+            }
+            let n = self.sock.read(&mut chunk).unwrap();
+            assert!(n > 0, "receiver closed the connection");
+            self.buf.extend_from_slice(&chunk[..n]);
+            match &mut self.cipher {
+                Some(c) => {
+                    while let Some(pt) = c.decrypt(&mut self.buf).unwrap() {
+                        self.plain.extend_from_slice(&pt);
+                    }
+                }
+                None => self.plain.append(&mut self.buf),
+            }
+        }
+    }
+
+    fn plist(&mut self, method: &str, uri: &str, body: &Value) -> Value {
+        let resp = self.call(
+            method,
+            uri,
+            "application/x-apple-binary-plist",
+            plist::to_bytes(body),
+        );
+        assert_eq!(resp.status, 200, "{method} {uri}");
+        plist::from_bytes(&resp.body).unwrap_or(Value::Dict(Vec::new()))
+    }
+}
+
+fn adts_frames(data: &[u8]) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let mut i = 0;
+    while i + 7 <= data.len() {
+        let header = if data[i + 1] & 1 == 1 { 7 } else { 9 };
+        let len = (usize::from(data[i + 3] & 3) << 11)
+            | (usize::from(data[i + 4]) << 3)
+            | usize::from(data[i + 5] >> 5);
+        frames.push(data[i + header..i + len].to_vec());
+        i += len;
+    }
+    frames
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let usage = "usage: aptest <host:port> <file.aac> <sample-rate> <seconds>";
+    let addr = args.next().expect(usage);
+    let file = args.next().expect(usage);
+    let rate: u32 = args.next().expect(usage).parse().unwrap();
+    let secs: f64 = args.next().expect(usage).parse().unwrap();
+    let frames = adts_frames(&std::fs::read(file).unwrap());
+    let frame_count = ((secs * f64::from(rate) / 1024.0) as usize).min(frames.len());
+
+    let t = Instant::now();
+    let sock = TcpStream::connect(&addr).unwrap();
+    sock.set_nodelay(true).unwrap();
+    let mut ctl = Control {
+        sock,
+        cipher: None,
+        cseq: 0,
+        buf: Vec::new(),
+        plain: Vec::new(),
+    };
+    let info = ctl.call("GET", "/info", "", Vec::new());
+    let info = plist::from_bytes(&info.body).unwrap();
+    println!(
+        "info: {:?} in {:?}",
+        info.get("name").and_then(Value::as_str),
+        t.elapsed()
+    );
+
+    let mut pairing = TransientClient::new();
+    let m2 = ctl.call(
+        "POST",
+        "/pair-setup",
+        "application/octet-stream",
+        pairing.m1(),
+    );
+    let m3 = pairing.m3(&m2.body).unwrap();
+    let m4 = ctl.call("POST", "/pair-setup", "application/octet-stream", m3);
+    let secret = pairing.finish(&m4.body).unwrap().to_vec();
+    ctl.cipher = Some(ChannelCipher::controller(Channel::Control, &secret));
+    println!("paired in {:?}", t.elapsed());
+
+    let session = ctl.plist(
+        "SETUP",
+        "rtsp://air2cast/1",
+        &Value::from([
+            ("timingProtocol", Value::from("PTP")),
+            ("name", Value::from("aptest")),
+            ("deviceID", Value::from("AA:BB:CC:00:00:01")),
+            (
+                "groupUUID",
+                Value::from("00000000-0000-4000-8000-00000000aaaa"),
+            ),
+        ]),
+    );
+    let event_port = session.get("eventPort").and_then(Value::as_u64).unwrap();
+    let host = addr.rsplit_once(':').unwrap().0.to_owned();
+    let _events = TcpStream::connect((host.as_str(), event_port as u16)).unwrap();
+
+    let key = [0x3cu8; 32];
+    let stream = ctl.plist(
+        "SETUP",
+        "rtsp://air2cast/1",
+        &Value::from([(
+            "streams",
+            Value::from(vec![Value::from([
+                ("type", Value::from(103u64)),
+                ("ct", Value::from(4u64)),
+                ("sr", Value::from(u64::from(rate))),
+                ("spf", Value::from(1024u64)),
+                ("shk", Value::from(&key[..])),
+                ("audioFormat", Value::from(0x40_0000u64)),
+            ])]),
+        )]),
+    );
+    let data_port = stream
+        .get("streams")
+        .and_then(Value::as_array)
+        .and_then(|s| s.first())
+        .and_then(|s| s.get("dataPort"))
+        .and_then(Value::as_u64)
+        .unwrap();
+    println!("set up in {:?}", t.elapsed());
+    ctl.call("RECORD", "rtsp://air2cast/1", "", Vec::new());
+
+    let mut data = TcpStream::connect((host.as_str(), data_port as u16)).unwrap();
+    data.set_nodelay(true).unwrap();
+    let aead = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key).unwrap());
+    let packet = |seq: u32, frame: &[u8]| {
+        let ts = seq * 1024;
+        let mut header = Vec::with_capacity(12);
+        header.extend_from_slice(&(0x8000_0000 | seq).to_be_bytes());
+        header.extend_from_slice(&ts.to_be_bytes());
+        let ssrc: u32 = if rate == 48000 {
+            0x1700_0000
+        } else {
+            0x1600_0000
+        };
+        header.extend_from_slice(&ssrc.to_be_bytes());
+        let nonce8 = u64::from(seq).to_le_bytes();
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&nonce8);
+        let mut body = frame.to_vec();
+        aead.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(&header[4..12]),
+            &mut body,
+        )
+        .unwrap();
+        let len = (2 + 12 + body.len() + 8) as u16;
+        let mut out = len.to_be_bytes().to_vec();
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&nonce8);
+        out
+    };
+
+    let frame_duration = 1024.0 / f64::from(rate);
+    let ahead = 2.0;
+    let mut sent = 0usize;
+    while sent < frame_count && (sent as f64) * frame_duration < ahead {
+        data.write_all(&packet(sent as u32, &frames[sent])).unwrap();
+        sent += 1;
+    }
+
+    let play_unix = unix();
+    let play = Instant::now();
+    ctl.plist(
+        "SETRATEANCHORTIME",
+        "rtsp://air2cast/1",
+        &Value::from([("rate", Value::from(1u64)), ("rtpTime", Value::from(0u64))]),
+    );
+    println!("play_unix {play_unix:.6}");
+
+    while sent < frame_count {
+        let due = play + Duration::from_secs_f64((sent as f64) * frame_duration - ahead);
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        data.write_all(&packet(sent as u32, &frames[sent])).unwrap();
+        sent += 1;
+    }
+    let end = play + Duration::from_secs_f64(secs + 1.0);
+    if let Some(wait) = end.checked_duration_since(Instant::now()) {
+        std::thread::sleep(wait);
+    }
+    ctl.plist("TEARDOWN", "rtsp://air2cast/1", &Value::Dict(Vec::new()));
+    println!("done");
+}

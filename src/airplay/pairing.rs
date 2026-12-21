@@ -684,6 +684,74 @@ fn open(
     Ok(())
 }
 
+/// The sender side of transient pair-setup (PIN 3939), for test senders.
+pub struct TransientClient {
+    srp: srp::Client,
+    key: Vec<u8>,
+    expected_proof: Vec<u8>,
+}
+
+impl Default for TransientClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransientClient {
+    pub fn new() -> Self {
+        Self {
+            srp: srp::Client::new(
+                srp::Group::homekit(),
+                SRP_USER,
+                b"3939",
+                &random::<32>(),
+            ),
+            key: Vec::new(),
+            expected_proof: Vec::new(),
+        }
+    }
+
+    pub fn m1(&self) -> Vec<u8> {
+        Tlv::new()
+            .with(STATE, &[1])
+            .with(METHOD, &[0])
+            .with(FLAGS, &[FLAG_TRANSIENT])
+            .encode()
+    }
+
+    pub fn m3(&mut self, m2: &[u8]) -> Result<Vec<u8>, Error> {
+        let m2 = Tlv::decode(m2)?;
+        if m2.get(STATE) != Some(&[2][..]) {
+            return Err(Error::UnexpectedState);
+        }
+        let salt = m2.get(SALT).ok_or(Error::Malformed)?;
+        let public = m2.get(PUBLIC_KEY).ok_or(Error::Malformed)?;
+        let session = self
+            .srp
+            .session(salt, public)
+            .ok_or(Error::Authentication)?;
+        self.key = session.key;
+        self.expected_proof = session.expected_server_proof;
+        Ok(Tlv::new()
+            .with(STATE, &[3])
+            .with(PUBLIC_KEY, self.srp.public_key())
+            .with(PROOF, &session.proof)
+            .encode())
+    }
+
+    /// Checks the receiver's proof and returns the session secret.
+    pub fn finish(&self, m4: &[u8]) -> Result<&[u8], Error> {
+        let m4 = Tlv::decode(m4)?;
+        if m4.get(STATE) != Some(&[4][..]) {
+            return Err(Error::UnexpectedState);
+        }
+        if m4.get(PROOF) != Some(&self.expected_proof[..]) {
+            return Err(Error::Authentication);
+        }
+        Ok(&self.key)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::srp::decode_hex;
