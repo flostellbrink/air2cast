@@ -9,7 +9,7 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use air2cast::cast::channel::{Channel, NS_CONNECTION, NS_RECEIVER, NS_WEBRTC};
+use air2cast::cast::channel::{Channel, NS_CONNECTION, NS_MEDIA, NS_RECEIVER, NS_WEBRTC};
 use serde_json::{Value, json};
 
 const APP_ID: &str = "85CDB22F";
@@ -333,9 +333,20 @@ fn main() {
         {
             volume_steps.pop();
             volume_request += 1;
-            let msg = json!({"type":"SET_VOLUME","requestId":volume_request,"volume":{"level":level}});
-            ch.send(SENDER, "receiver-0", NS_RECEIVER, &msg.to_string())
-                .unwrap();
+            if std::env::var_os("MEDIA_VOLUME").is_some() {
+                let msg = json!({
+                    "type": "SET_VOLUME",
+                    "requestId": volume_request,
+                    "mediaSessionId": 0,
+                    "volume": {"level": level},
+                });
+                ch.send(SENDER, &transport, NS_MEDIA, &msg.to_string())
+                    .unwrap();
+            } else {
+                let msg = json!({"type":"SET_VOLUME","requestId":volume_request,"volume":{"level":level}});
+                ch.send(SENDER, "receiver-0", NS_RECEIVER, &msg.to_string())
+                    .unwrap();
+            }
             println!("volume {level} sent at unix {:.4}", unix());
         }
         let due = (t0_instant + frame_duration * k as u32)

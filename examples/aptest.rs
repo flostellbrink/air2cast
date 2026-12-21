@@ -253,10 +253,22 @@ fn main() {
     );
     println!("play_unix {play_unix:.6}");
 
+    let pause_at = std::env::var("PAUSE_AT")
+        .ok()
+        .map(|s| play + Duration::from_secs_f64(s.parse().unwrap()));
     while sent < frame_count {
         let due = play + Duration::from_secs_f64((sent as f64) * frame_duration - ahead);
         if let Some(wait) = due.checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);
+        }
+        if pause_at.is_some_and(|p| Instant::now() >= p) {
+            println!("pause_unix {:.6}", unix());
+            ctl.plist(
+                "SETRATEANCHORTIME",
+                "rtsp://air2cast/1",
+                &Value::from([("rate", Value::from(0u64))]),
+            );
+            break;
         }
         data.write_all(&packet(sent as u32, &frames[sent])).unwrap();
         sent += 1;

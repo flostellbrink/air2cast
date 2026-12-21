@@ -31,6 +31,10 @@ const SR_BURST: Duration = Duration::from_millis(150);
 const SR_BURST_INTERVAL: Duration = Duration::from_millis(10);
 const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
 const FRAME_SAMPLES: u32 = 1024;
+/// A device mute is heard this long after the request (measured 75 ms).
+const MUTE_DELAY: Duration = Duration::from_millis(80);
+/// The mute ends this long after the last sent frame has played.
+const UNMUTE_MARGIN: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Format {
@@ -91,6 +95,10 @@ struct State {
     session: Option<Session>,
     /// The format that the AirPlay sender streams, while one is active.
     wanted: Option<Format>,
+    /// When the last frame sent finishes playing.
+    heard_until: Option<Instant>,
+    /// When to undo our own mute.
+    unmute_at: Option<Instant>,
     queue: VecDeque<(u32, Vec<u8>)>,
     anchor: Option<Anchor>,
     shutdown: bool,
@@ -176,18 +184,45 @@ impl Player {
     }
 
     /// Sets the play anchor. `None` pauses: queued frames stay but nothing
-    /// is sent.
+    /// is sent, and audio already sent is muted.
     pub fn set_anchor(&self, anchor: Option<Anchor>) {
         let (lock, cvar) = &*self.state;
-        lock.lock().unwrap().anchor = anchor;
+        let mut state = lock.lock().unwrap();
+        let mute = anchor.is_none() && self.silence_in_flight(&mut state);
+        state.anchor = anchor;
         cvar.notify_all();
+        drop(state);
+        if mute {
+            let _ = self.device.set_muted(true);
+        }
+    }
+
+    /// Audio already sent plays for up to the Cast delay. The device mute is
+    /// faster, so it hides that audio until it has played. Returns true when
+    /// the caller must mute.
+    fn silence_in_flight(&self, state: &mut State) -> bool {
+        let now = Instant::now();
+        let Some(end) = state.heard_until.take() else {
+            return false;
+        };
+        if end <= now + MUTE_DELAY {
+            return false;
+        }
+        let user_muted =
+            state.unmute_at.is_none() && self.device.volume().is_some_and(|v| v.muted);
+        if user_muted {
+            return false;
+        }
+        state.unmute_at = Some(end + UNMUTE_MARGIN);
+        true
     }
 
     pub fn anchor(&self) -> Option<Anchor> {
         self.state.0.lock().unwrap().anchor
     }
 
-    /// Drops queued frames with RTP time before `until`, or all of them.
+    /// Drops queued frames with RTP time before `until`, or all of them, and
+    /// mutes audio already sent.
     pub fn flush(&self, until: Option<u32>) {
         let (lock, cvar) = &*self.state;
         let mut state = lock.lock().unwrap();
@@ -197,7 +232,12 @@ impl Player {
                 .retain(|(rtp, _)| (rtp.wrapping_sub(until) as i32) >= 0),
             None => state.queue.clear(),
         }
+        let mute = self.silence_in_flight(&mut state);
         cvar.notify_all();
+        drop(state);
+        if mute {
+            let _ = self.device.set_muted(true);
+        }
     }
 
     /// Ends the Cast session.
@@ -311,6 +351,14 @@ impl Player {
                 }
                 wake = wake.min(session.next_sr);
             }
+            if let Some(unmute_at) = state.unmute_at {
+                if now >= unmute_at {
+                    state.unmute_at = None;
+                    let _ = self.device.set_muted(false);
+                } else {
+                    wake = wake.min(unmute_at);
+                }
+            }
             if let (Some(anchor), Some(_)) = (anchor, state.session.as_ref()) {
                 while let Some(&(rtp, _)) = state.queue.front() {
                     let session = state.session.as_ref().unwrap();
@@ -334,9 +382,12 @@ impl Player {
                     }
                     let session = state.session.as_mut().unwrap();
                     let cast_rtp = session.rtp_at(play_at);
+                    let frame_end = play_at
+                        + Duration::from_secs_f64(f64::from(FRAME_SAMPLES) / rate);
                     for packet in session.sender.frame(cast_rtp, &frame) {
                         let _ = session.sock.send(&packet);
                     }
+                    state.heard_until = Some(frame_end);
                 }
             }
             let timeout = wake.saturating_duration_since(Instant::now());
