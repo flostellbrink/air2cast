@@ -1,8 +1,10 @@
-//! Streams an Ogg Opus file to the audio-only Cast Streaming app in real time.
+//! Streams an Ogg Opus or ADTS AAC file to the audio-only Cast Streaming app
+//! in real time.
 //!
-//! usage: streamprobe <ip> <file.opus> <target-delay-ms> <seconds>
-//! Frame k (10 ms each) has sender time t0 + k * 10 ms. The program prints t0
-//! as Unix time, so a recording shows the play delay of each frame.
+//! usage: streamprobe <ip> <file.opus|file.aac> <target-delay-ms> <seconds>
+//! Frame k has sender time t0 + k * frame duration. The program prints t0 as
+//! Unix time, so a recording shows the play delay of each frame. AAC frames
+//! are sent without their ADTS header unless AAC_ADTS is set.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,7 +16,6 @@ const APP_ID: &str = "85CDB22F";
 const SENDER: &str = "sender-0";
 const SSRC: u32 = 1;
 const PAYLOAD_TYPE: u8 = 127;
-const RATE: u32 = 48000;
 const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
 
 fn unix() -> f64 {
@@ -52,6 +53,24 @@ fn read_ogg_opus(data: &[u8]) -> (Vec<Vec<u8>>, u16) {
     assert!(packets[0].starts_with(b"OpusHead"));
     let pre_skip = u16::from_le_bytes([packets[0][10], packets[0][11]]);
     (packets.split_off(2), pre_skip)
+}
+
+/// Returns the AAC frames of an ADTS file, with or without their ADTS headers.
+fn read_adts(data: &[u8], keep_header: bool) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let mut i = 0;
+    while i + 7 <= data.len() {
+        assert!(data[i] == 0xff && data[i + 1] & 0xf0 == 0xf0, "lost ADTS sync");
+        let protection_absent = data[i + 1] & 1 == 1;
+        let len = (usize::from(data[i + 3] & 3) << 11)
+            | (usize::from(data[i + 4]) << 3)
+            | usize::from(data[i + 5] >> 5);
+        let header = if protection_absent { 7 } else { 9 };
+        let start = if keep_header { i } else { i + header };
+        frames.push(data[start..i + len].to_vec());
+        i += len;
+    }
+    frames
 }
 
 fn rtp_packet(seq: u16, frame_id: u32, rtp_ts: u32, payload: &[u8]) -> Vec<u8> {
@@ -144,7 +163,7 @@ fn describe_rtcp(buf: &[u8]) -> String {
                         });
                         j += 4;
                     }
-                    out.push(format!("LOG frame={} [{}]", rtp / 480, events.join(" ")));
+                    out.push(format!("LOG rtp={rtp} [{}]", events.join(" ")));
                 }
             }
             _ => out.push(format!("pt={pt} subtype={subtype} len={}", body.len())),
@@ -168,8 +187,18 @@ fn main() {
         .map(|s| s.parse::<f64>().unwrap() / 1e3)
         .unwrap_or(0.0);
 
-    let (packets, pre_skip) = read_ogg_opus(&std::fs::read(file).unwrap());
-    println!("{} opus packets, pre-skip {pre_skip}", packets.len());
+    let rate: u32 = std::env::var("RATE")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(48000);
+    let data = std::fs::read(&file).unwrap();
+    let (codec, packets, pre_skip, frame_samples) = if file.ends_with(".aac") {
+        let keep_header = std::env::var("AAC_ADTS").is_ok();
+        ("aac", read_adts(&data, keep_header), 0, 1024u32)
+    } else {
+        let (packets, pre_skip) = read_ogg_opus(&data);
+        ("opus", packets, pre_skip, 480u32)
+    };
+    println!("{} {codec} packets, pre-skip {pre_skip}", packets.len());
 
     let addr: SocketAddr = format!("{ip}:8009").parse().unwrap();
     println!("begin_unix {:.6}", unix());
@@ -208,14 +237,14 @@ fn main() {
         "offer": {"castMode": "mirroring", "supportedStreams": [{
             "index": 0,
             "type": "audio_source",
-            "codecName": "opus",
+            "codecName": codec,
             "rtpProfile": "cast",
             "rtpPayloadType": PAYLOAD_TYPE,
             "ssrc": SSRC,
             "targetDelay": delay,
             "bitRate": 128000,
-            "sampleRate": RATE,
-            "timeBase": format!("1/{RATE}"),
+            "sampleRate": rate,
+            "timeBase": format!("1/{rate}"),
             "channels": 2,
             "receiverRtcpEventLog": true,
         }]},
@@ -253,12 +282,12 @@ fn main() {
         .map(|s| s.parse().unwrap())
         .unwrap_or(0);
     let lead = Duration::from_millis(50 + sr_preroll_ms);
-    let frame_samples = 480u32;
+    let frame_duration = Duration::from_secs_f64(f64::from(frame_samples) / f64::from(rate));
     let t0_instant = Instant::now() + lead;
     let t0_unix = unix() + lead.as_secs_f64();
     println!(
         "t0_unix {t0_unix:.6} target_delay {delay} pre_skip_s {:.6}",
-        f64::from(pre_skip) / f64::from(RATE)
+        f64::from(pre_skip) / f64::from(rate)
     );
 
     let mut seq: u16 = 0;
@@ -271,7 +300,7 @@ fn main() {
     let preroll_sr_interval = Duration::from_millis(10);
     let mut next_status = t0_instant;
     let mut rtcp_buf = [0u8; 1500];
-    let total = ((secs * 100.0) as usize).min(packets.len());
+    let total = ((secs / frame_duration.as_secs_f64()) as usize).min(packets.len());
     let mut last_rtcp = String::new();
     // Optional test of a late start: the first frames are held back and then
     // sent as a burst.
@@ -305,7 +334,7 @@ fn main() {
                 .unwrap();
             println!("volume {level} sent at unix {:.4}", unix());
         }
-        let due = (t0_instant + Duration::from_millis(10 * k as u64))
+        let due = (t0_instant + frame_duration * k as u32)
             .max(t0_instant + Duration::from_millis(first_late_ms));
         loop {
             while let Ok(n) = udp.recv(&mut rtcp_buf) {
@@ -319,7 +348,7 @@ fn main() {
                 } else {
                     -(t0_instant - now).as_secs_f64()
                 };
-                let rtp_ts = (elapsed * f64::from(RATE)).round() as i64 as u32;
+                let rtp_ts = (elapsed * f64::from(rate)).round() as i64 as u32;
                 let sr_ntp = ntp(t0_unix + elapsed + sr_shift);
                 let sr = sender_report(sr_ntp, rtp_ts, u32::from(seq), octets);
                 let _ = udp.send(&sr);
