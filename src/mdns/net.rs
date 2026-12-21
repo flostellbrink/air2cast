@@ -27,12 +27,25 @@ impl Iface {
     }
 }
 
-/// IPv4 interfaces that can carry link-local multicast, sorted.
+/// Interfaces of VMs, containers, VPNs and Apple peer-to-peer links. A
+/// sender that finds us on one of them often cannot connect back over it.
+const VIRTUAL_PREFIXES: &[&str] = &[
+    "bridge", "vmenet", "vmnet", "vboxnet", "utun", "awdl", "llw", "docker", "br-",
+    "veth", "virbr", "tun", "tap", "wg", "zt",
+];
+
+fn is_virtual(name: &str) -> bool {
+    VIRTUAL_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// IPv4 interfaces that can carry link-local multicast to physical
+/// networks, sorted.
 pub fn interfaces() -> Vec<Iface> {
     let mut ifaces: Vec<Iface> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter(|i| i.is_oper_up() && !i.is_loopback() && !i.is_p2p())
+        .filter(|i| !is_virtual(&i.name))
         .filter_map(|i| match i.addr {
             if_addrs::IfAddr::V4(a) => Some(Iface {
                 ip: a.ip,
