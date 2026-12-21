@@ -1,0 +1,44 @@
+# air2cast
+
+An AirPlay 2 receiver that plays to a Chromecast Audio. One executable, no runtime dependencies: it has its own mDNS responder, AirPlay pairing and PTP follower.
+
+Goals and measurements: [docs/goals.md](docs/goals.md).
+
+## Build
+
+```
+cargo build --release
+```
+
+The binary is `target/release/air2cast`.
+
+## Run
+
+```
+air2cast [--cast <name or id>] [--name <AirPlay name>] [--port <port>]
+```
+
+- With no arguments, air2cast uses the first Chromecast Audio on the network and its name.
+- `--cast` selects a Cast device by its friendly name or ID.
+- `--name` sets the AirPlay speaker name.
+- `--port` sets the RTSP port. The default is 7000, or a free port when 7000 is in use.
+- `AIR2CAST_DEBUG=1` logs every RTSP request.
+
+## Network
+
+air2cast must receive:
+
+- TCP on the RTSP port, and on the ports that it opens for each AirPlay session.
+- UDP 5353 (mDNS).
+- UDP 319 and 320 (PTP). On Linux, ports below 1024 need the `CAP_NET_BIND_SERVICE` capability. Without these ports, playback starts a fixed time after the play command instead of at the sender's time.
+
+## How it works
+
+- The sender streams buffered AAC. air2cast decrypts each frame and sends it unchanged to the Chromecast over Cast Streaming (the protocol that Chrome uses to cast a tab). There is no decode and no encode.
+- Each frame plays at the time that the sender sets.
+- Volume changes go both ways: from the sender to the Chromecast, and from the Chromecast (for example the Google Home app) back to the sender.
+
+## Limits
+
+- Realtime (ALAC) streams do not play yet.
+- Not tested with an iPhone or a Mac sender yet.
