@@ -11,6 +11,7 @@ use super::events::Events;
 use super::pairing::{
     Channel, ChannelCipher, Controllers, PairSetup, PairVerify, Rejection,
 };
+use super::ptp::{self, Clock};
 use super::receiver::{Receiver, SOURCE_VERSION};
 use crate::player::{Anchor, Format, Player};
 use crate::plist::{self, Value};
@@ -28,6 +29,7 @@ pub struct Server {
     receiver: Arc<Receiver>,
     player: Player,
     events: Events,
+    clock: Option<Clock>,
 }
 
 /// AirPlay volume (-30 dB to 0 dB, -144 for mute) to Cast volume.
@@ -48,11 +50,14 @@ pub fn airplay_db(level: f64, muted: bool) -> f64 {
 }
 
 impl Server {
-    pub fn new(receiver: Arc<Receiver>, player: Player) -> Self {
+    /// `clock` is the PTP follower. Without it, playback starts a fixed time
+    /// after the play command.
+    pub fn new(receiver: Arc<Receiver>, player: Player, clock: Option<Clock>) -> Self {
         Self {
             receiver,
             player,
             events: Events::new(),
+            clock,
         }
     }
 
@@ -176,11 +181,16 @@ impl Server {
                 let rate = body.get("rate").and_then(Value::as_u64).unwrap_or(0);
                 if rate & 1 == 1 {
                     let rtp = body.get("rtpTime").and_then(Value::as_u64).unwrap_or(0);
+                    let now = Instant::now();
+                    let at = self.anchor_time(&body).unwrap_or(now + START_DELAY);
                     self.player.set_anchor(Some(Anchor {
                         rtp: rtp as u32,
-                        at: Instant::now() + START_DELAY,
+                        at,
                     }));
-                    log::info("play");
+                    let lead = at
+                        .checked_duration_since(now)
+                        .map_or_else(|| format!("-{:?}", now - at), |d| format!("{d:?}"));
+                    log::info(&format!("play, first frame due in {lead}"));
                 } else {
                     self.player.set_anchor(None);
                     log::info("pause");
@@ -231,6 +241,26 @@ impl Server {
         }
     }
 
+    /// The local time of the anchor's network time, if the PTP clock knows
+    /// the sender's clock.
+    fn anchor_time(&self, body: &Value) -> Option<Instant> {
+        let clock = self.clock.as_ref()?;
+        let secs = body.get("networkTimeSecs").and_then(Value::as_u64)?;
+        let frac = body
+            .get("networkTimeFrac")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let timeline = body.get("networkTimeTimelineID").and_then(Value::as_u64);
+        let at = clock.to_local(timeline, ptp::network_time_ns(secs, frac));
+        if at.is_none() {
+            log::info(&format!(
+                "no PTP time for timeline {timeline:?}, status {:?}",
+                clock.status()
+            ));
+        }
+        at
+    }
+
     fn set_volume(&self, db: f64) {
         let device = self.player.device();
         if let Some(level) = cast_level(db) {
@@ -254,6 +284,12 @@ impl Server {
         let body = plist::from_bytes(&req.body)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let Some(streams) = body.get("streams").and_then(Value::as_array) else {
+            log::info(&format!(
+                "session from {:?} ({:?}), timing {:?}",
+                body.get("name").and_then(Value::as_str),
+                body.get("model").and_then(Value::as_str),
+                body.get("timingProtocol").and_then(Value::as_str),
+            ));
             let listener = TcpListener::bind(("0.0.0.0", 0))?;
             let event_port = listener.local_addr()?.port();
             let events = self.events.clone();
@@ -291,6 +327,17 @@ impl Server {
         let mut replies = Vec::new();
         for stream in streams {
             let kind = stream.get("type").and_then(Value::as_u64).unwrap_or(0);
+            let field = |key| stream.get(key).and_then(Value::as_u64);
+            log::info(&format!(
+                "stream type {kind} ct {:?} sr {:?} spf {:?} audioFormat {:?} \
+                 latency {:?}..{:?}",
+                field("ct"),
+                field("sr"),
+                field("spf"),
+                field("audioFormat").map(|f| format!("{f:#x}")),
+                field("latencyMin"),
+                field("latencyMax"),
+            ));
             let control = UdpSocket::bind(("0.0.0.0", 0))?;
             let control_port = control.local_addr()?.port();
             std::thread::spawn(move || drain_udp(control));

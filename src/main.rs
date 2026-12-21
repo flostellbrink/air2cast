@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use air2cast::airplay::ptp::Clock;
 use air2cast::airplay::receiver::{DEFAULT_FEATURES, Receiver};
 use air2cast::airplay::server::{Server, airplay_db};
 use air2cast::cast::device::{Device, Event};
@@ -141,7 +142,16 @@ fn main() -> ExitCode {
     };
     eprintln!("AirPlay speaker {name} on port {port}");
 
-    let server = Arc::new(Server::new(receiver, player));
+    let clock = match Clock::start() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!(
+                "PTP ports 319 and 320 are not available ({e}); timing will be approximate"
+            );
+            None
+        }
+    };
+    let server = Arc::new(Server::new(receiver, player, clock));
     let sender_events = server.events().clone();
     std::thread::spawn(move || {
         for event in events {
