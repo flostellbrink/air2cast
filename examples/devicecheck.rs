@@ -11,8 +11,8 @@ use air2cast::cast::streaming::{AUDIO_MIRRORING_APP_ID, Codec, StreamConfig};
 fn main() {
     let ip = std::env::args().nth(1).expect("usage: devicecheck <ip>");
     let t = Instant::now();
-    let (device, events) =
-        Device::connect(format!("{ip}:8009").parse().unwrap()).unwrap();
+    let addr: std::net::SocketAddr = format!("{ip}:8009").parse().unwrap();
+    let (device, events) = Device::connect(move || Some(addr)).unwrap();
     println!("connected and status in {:?}", t.elapsed());
     let original = device.volume().expect("volume");
     println!("volume {original:?}, app {:?}", device.app());
@@ -49,6 +49,14 @@ fn main() {
         }
     }
     device.set_volume(original.level).unwrap();
+    while let Ok(event) = events.recv_timeout(Duration::from_secs(2)) {
+        println!("event {event:?}");
+        if let Event::Volume { volume, .. } = event
+            && (volume.level - original.level).abs() < 0.001
+        {
+            break;
+        }
+    }
     device.stop(&app).unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     while let Ok(event) = events.recv_timeout(deadline - Instant::now()) {
@@ -57,5 +65,19 @@ fn main() {
             break;
         }
     }
+
+    let t = Instant::now();
     device.close();
+    let mut reconnected = None;
+    while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+        println!("event {event:?} after {:?}", t.elapsed());
+        if event == Event::Connected {
+            reconnected = Some(t.elapsed());
+            break;
+        }
+    }
+    println!(
+        "reconnected after {reconnected:?}, volume {:?}",
+        device.volume()
+    );
 }

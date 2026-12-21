@@ -37,9 +37,14 @@ pub enum Event {
     /// The running app changed, for example because another sender took
     /// over the device.
     App(Option<App>),
-    /// The connection closed.
-    Closed,
+    /// The connection closed. The device reconnects by itself.
+    Disconnected,
+    /// The connection is up again after [`Event::Disconnected`].
+    Connected,
 }
+
+const RECONNECT_FIRST: Duration = Duration::from_millis(500);
+const RECONNECT_MAX: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct State {
@@ -58,7 +63,7 @@ const VOLUME_STALE: Duration = Duration::from_millis(1500);
 
 #[derive(Clone)]
 pub struct Device {
-    conn: Connection,
+    conn: Arc<Mutex<Option<Connection>>>,
     state: Arc<(Mutex<State>, Condvar)>,
     next_id: Arc<Mutex<u64>>,
 }
@@ -79,37 +84,116 @@ fn parse_app(app: &Value) -> Option<App> {
 }
 
 impl Device {
-    /// Connects and asks for the receiver status. Events arrive on the
-    /// returned receiver until the connection closes.
-    pub fn connect(addr: SocketAddr) -> io::Result<(Self, mpsc::Receiver<Event>)> {
+    /// Connects to the address that `resolve` returns and asks for the
+    /// receiver status. When the connection drops, the device reconnects
+    /// with backoff and calls `resolve` again for each attempt, so an
+    /// address change is found. Events arrive on the returned receiver.
+    pub fn connect<F>(resolve: F) -> io::Result<(Self, mpsc::Receiver<Event>)>
+    where
+        F: Fn() -> Option<SocketAddr> + Send + 'static,
+    {
+        let addr = resolve()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "device not found"))?;
         let (conn, messages) = Connection::connect(addr, Duration::from_secs(3))?;
         let device = Self {
-            conn,
+            conn: Arc::new(Mutex::new(Some(conn))),
             state: Arc::new((Mutex::new(State::default()), Condvar::new())),
             next_id: Arc::new(Mutex::new(first_request_id())),
         };
         let (events_tx, events) = mpsc::channel();
-        let dispatcher = device.clone();
+        let supervisor = device.clone();
         std::thread::Builder::new()
             .name("cast-device".into())
-            .spawn(move || {
-                for msg in messages {
-                    if let Ok(v) = serde_json::from_str::<Value>(&msg.payload) {
-                        dispatcher.dispatch(&v, &events_tx);
-                    }
-                }
-                let (lock, cvar) = &*dispatcher.state;
-                let mut state = lock.lock().unwrap();
-                state.closed = true;
-                state.pending.clear();
-                cvar.notify_all();
-                let _ = events_tx.send(Event::Closed);
-            })?;
-        device
-            .conn
-            .send(SENDER, RECEIVER, NS_CONNECTION, r#"{"type":"CONNECT"}"#)?;
+            .spawn(move || supervisor.supervise(messages, &events_tx, resolve))?;
+        device.send_raw(RECEIVER, NS_CONNECTION, r#"{"type":"CONNECT"}"#)?;
         device.request(NS_RECEIVER, json!({"type": "GET_STATUS"}))?;
         Ok((device, events))
+    }
+
+    fn supervise<F>(
+        &self,
+        first: mpsc::Receiver<super::channel::Message>,
+        events: &mpsc::Sender<Event>,
+        resolve: F,
+    ) where
+        F: Fn() -> Option<SocketAddr>,
+    {
+        let mut messages = Some(first);
+        loop {
+            if let Some(messages) = messages.take() {
+                for msg in messages {
+                    if let Ok(v) = serde_json::from_str::<Value>(&msg.payload) {
+                        self.dispatch(&v, events);
+                    }
+                }
+            }
+            self.mark_disconnected(events);
+            let mut delay = RECONNECT_FIRST;
+            while messages.is_none() {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(RECONNECT_MAX);
+                let Some(addr) = resolve() else { continue };
+                let Ok((conn, rx)) = Connection::connect(addr, Duration::from_secs(3))
+                else {
+                    continue;
+                };
+                *self.conn.lock().unwrap() = Some(conn);
+                self.state.0.lock().unwrap().closed = false;
+                let status = self
+                    .send_raw(RECEIVER, NS_CONNECTION, r#"{"type":"CONNECT"}"#)
+                    .and_then(|()| {
+                        self.send_tracked(
+                            RECEIVER,
+                            NS_RECEIVER,
+                            json!({"type": "GET_STATUS"}),
+                            "requestId",
+                        )
+                    });
+                if status.is_ok() {
+                    messages = Some(rx);
+                    let _ = events.send(Event::Connected);
+                }
+            }
+        }
+    }
+
+    fn mark_disconnected(&self, events: &mpsc::Sender<Event>) {
+        if let Some(conn) = self.conn.lock().unwrap().take() {
+            conn.close();
+        }
+        let (lock, cvar) = &*self.state;
+        let mut state = lock.lock().unwrap();
+        let was_connected = !state.closed;
+        state.closed = true;
+        state.pending.clear();
+        state.volume_in_flight = None;
+        if state.app.take().is_some() {
+            let _ = events.send(Event::App(None));
+        }
+        cvar.notify_all();
+        if was_connected {
+            let _ = events.send(Event::Disconnected);
+        }
+    }
+
+    fn send_raw(
+        &self,
+        destination: &str,
+        namespace: &str,
+        payload: &str,
+    ) -> io::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let conn = conn.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        conn.send(SENDER, destination, namespace, payload)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        !self.state.0.lock().unwrap().closed
+    }
+
+    /// The address of the current connection.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.conn.lock().unwrap().as_ref()?.peer_addr().ok()
     }
 
     fn dispatch(&self, v: &Value, events: &mpsc::Sender<Event>) {
@@ -125,16 +209,16 @@ impl Device {
         if let Some(tx) = reply_to {
             let _ = tx.send(v.clone());
         }
-        let finished_volume = {
+        {
             let (lock, _) = &*self.state;
             let mut state = lock.lock().unwrap();
-            let done = id.is_some() && state.volume_in_flight.map(|f| f.0) == id;
-            if done {
+            if id.is_some() && state.volume_in_flight.map(|f| f.0) == id {
                 state.volume_in_flight = None;
             }
-            done
-        };
-        if finished_volume {
+        }
+        if v["type"] == "RECEIVER_STATUS" {
+            // Also covers a request that was lost when the connection
+            // dropped: the first status after a reconnect sends it again.
             let _ = self.send_volume_target();
         }
     }
@@ -165,8 +249,7 @@ impl Device {
         };
         let payload =
             json!({"type": "SET_VOLUME", "requestId": id, "volume": {"level": level}});
-        self.conn
-            .send(SENDER, RECEIVER, NS_RECEIVER, &payload.to_string())
+        self.send_raw(RECEIVER, NS_RECEIVER, &payload.to_string())
     }
 
     fn apply_status(&self, v: &Value, ours: bool, events: &mpsc::Sender<Event>) {
@@ -221,8 +304,7 @@ impl Device {
             }
             state.pending.insert(id, tx);
         }
-        self.conn
-            .send(SENDER, destination, namespace, &payload.to_string())?;
+        self.send_raw(destination, namespace, &payload.to_string())?;
         Ok(rx)
     }
 
@@ -289,12 +371,7 @@ impl Device {
             }
         }
         let app = self.app().ok_or(io::ErrorKind::NotConnected)?;
-        self.conn.send(
-            SENDER,
-            &app.transport_id,
-            NS_CONNECTION,
-            r#"{"type":"CONNECT"}"#,
-        )?;
+        self.send_raw(&app.transport_id, NS_CONNECTION, r#"{"type":"CONNECT"}"#)?;
         Ok(app)
     }
 
@@ -313,7 +390,10 @@ impl Device {
             .map(drop)
     }
 
+    /// Closes the current connection. The device then reconnects.
     pub fn close(&self) {
-        self.conn.close();
+        if let Some(conn) = self.conn.lock().unwrap().as_ref() {
+            conn.close();
+        }
     }
 }

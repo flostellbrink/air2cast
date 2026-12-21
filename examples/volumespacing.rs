@@ -13,8 +13,8 @@ fn main() {
     let ip = args.next().expect(usage);
     let steps: u32 = args.next().expect(usage).parse().unwrap();
     let gap: u64 = args.next().expect(usage).parse().unwrap();
-    let (device, events) =
-        Device::connect(format!("{ip}:8009").parse().unwrap()).unwrap();
+    let addr: std::net::SocketAddr = format!("{ip}:8009").parse().unwrap();
+    let (device, events) = Device::connect(move || Some(addr)).unwrap();
     let base = device.volume().unwrap().level;
     let t = Instant::now();
     for i in 1..=steps {

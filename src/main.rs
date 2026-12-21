@@ -2,7 +2,7 @@
 
 use std::net::{SocketAddr, TcpListener};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use air2cast::airplay::ptp::Clock;
@@ -99,14 +99,26 @@ fn main() -> ExitCode {
         cast.addr, cast.port
     );
 
-    let (device, events) = match Device::connect(SocketAddr::new(cast.addr, cast.port)) {
+    let found = Mutex::new(Some(SocketAddr::new(cast.addr, cast.port)));
+    let id = cast_id.clone();
+    let resolve = move || {
+        if let Some(addr) = found.lock().unwrap().take() {
+            return Some(addr);
+        }
+        mdns::browse("_googlecast._tcp", Duration::from_secs(3))
+            .ok()?
+            .into_iter()
+            .find(|i| i.txt.get_str("id") == Some(id.as_str()))
+            .map(|i| SocketAddr::new(i.addr, i.port))
+    };
+    let (device, events) = match Device::connect(resolve) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("cannot connect to {cast_name}: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let player = Player::new(device, cast.addr);
+    let player = Player::new(device);
 
     let name = options.name.unwrap_or(cast_name);
     let receiver = Arc::new(Receiver::new(&name, cast_id.as_bytes(), DEFAULT_FEATURES));
@@ -151,7 +163,7 @@ fn main() -> ExitCode {
             None
         }
     };
-    let server = Arc::new(Server::new(receiver, player, clock));
+    let server = Arc::new(Server::new(receiver, player.clone(), clock));
     let sender_events = server.events().clone();
     std::thread::spawn(move || {
         for event in events {
@@ -168,10 +180,18 @@ fn main() -> ExitCode {
                         sender_events.set_volume(volume.level);
                     }
                 }
-                Event::App(app) => eprintln!("Cast app: {app:?}"),
-                Event::Closed => {
-                    eprintln!("Cast connection closed");
-                    std::process::exit(1);
+                Event::App(app) => {
+                    if player.on_app(app.as_ref()) {
+                        eprintln!("another Cast app took over: {app:?}");
+                    }
+                }
+                Event::Disconnected => {
+                    eprintln!("Cast connection lost, reconnecting");
+                    player.on_disconnected();
+                }
+                Event::Connected => {
+                    eprintln!("Cast connection restored");
+                    player.on_connected();
                 }
                 Event::Volume { .. } => {}
             }

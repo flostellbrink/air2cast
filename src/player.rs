@@ -89,6 +89,8 @@ fn ntp_now() -> u64 {
 #[derive(Default)]
 struct State {
     session: Option<Session>,
+    /// The format that the AirPlay sender streams, while one is active.
+    wanted: Option<Format>,
     queue: VecDeque<(u32, Vec<u8>)>,
     anchor: Option<Anchor>,
     shutdown: bool,
@@ -97,15 +99,13 @@ struct State {
 #[derive(Clone)]
 pub struct Player {
     device: Device,
-    device_ip: IpAddr,
     state: Arc<(Mutex<State>, Condvar)>,
 }
 
 impl Player {
-    pub fn new(device: Device, device_ip: IpAddr) -> Self {
+    pub fn new(device: Device) -> Self {
         let player = Self {
             device,
-            device_ip,
             state: Arc::new((Mutex::new(State::default()), Condvar::new())),
         };
         let worker = player.clone();
@@ -119,11 +119,17 @@ impl Player {
     /// Makes sure a Cast Streaming session for `format` runs.
     pub fn start(&self, format: Format) -> io::Result<()> {
         {
-            let state = self.state.0.lock().unwrap();
+            let mut state = self.state.0.lock().unwrap();
+            state.wanted = Some(format);
             if state.session.as_ref().is_some_and(|s| s.format == format) {
                 return Ok(());
             }
         }
+        let device_ip: IpAddr = self
+            .device
+            .peer_addr()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .ip();
         let app = self.device.launch(AUDIO_MIRRORING_APP_ID)?;
         let ssrc = 1;
         let config = StreamConfig {
@@ -136,8 +142,9 @@ impl Player {
         };
         let answer = self.device.offer(&app, &config)?;
         let sock = UdpSocket::bind(("0.0.0.0", 0))?;
-        sock.connect((self.device_ip, answer.udp_port))?;
+        sock.connect((device_ip, answer.udp_port))?;
         let rtcp = sock.try_clone()?;
+        rtcp.set_read_timeout(Some(Duration::from_secs(1)))?;
         let now = Instant::now();
         let mut session = Session {
             app,
@@ -200,6 +207,7 @@ impl Player {
             let mut state = lock.lock().unwrap();
             state.queue.clear();
             state.anchor = None;
+            state.wanted = None;
             cvar.notify_all();
             state.session.take()
         };
@@ -208,13 +216,57 @@ impl Player {
         }
     }
 
+    /// The Cast connection dropped, so the session is gone.
+    pub fn on_disconnected(&self) {
+        let (lock, cvar) = &*self.state;
+        lock.lock().unwrap().session = None;
+        cvar.notify_all();
+    }
+
+    /// The Cast connection is back. Starts a new session if a sender
+    /// still streams.
+    pub fn on_connected(&self) {
+        let wanted = self.state.0.lock().unwrap().wanted;
+        if let Some(format) = wanted {
+            let player = self.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = player.start(format) {
+                    eprintln!("cannot restart the Cast session: {e}");
+                }
+            });
+        }
+    }
+
+    /// Handles a change of the app on the device. Returns true when another
+    /// app replaced our session, so the sender should stop.
+    pub fn on_app(&self, app: Option<&App>) -> bool {
+        if !self.device.is_connected() {
+            return false;
+        }
+        let (lock, cvar) = &*self.state;
+        let mut state = lock.lock().unwrap();
+        let ours = state.session.as_ref().map(|s| s.app.session_id.as_str());
+        if ours.is_none() || app.map(|a| a.session_id.as_str()) == ours {
+            return false;
+        }
+        state.session = None;
+        state.wanted = None;
+        state.anchor = None;
+        state.queue.clear();
+        cvar.notify_all();
+        true
+    }
+
     pub fn device(&self) -> &Device {
         &self.device
     }
 
+    /// Answers receiver feedback until the session of `sock` ends. The
+    /// socket has a read timeout, so the thread notices a session end.
     fn receive_rtcp(&self, sock: UdpSocket) {
         let mut buf = [0u8; 1500];
-        while let Ok(n) = sock.recv(&mut buf) {
+        loop {
+            let received = sock.recv(&mut buf);
             let (lock, _) = &*self.state;
             let mut state = lock.lock().unwrap();
             let Some(session) = state.session.as_mut() else {
@@ -223,6 +275,18 @@ impl Player {
             if session.sock.local_addr().ok() != sock.local_addr().ok() {
                 return;
             }
+            let n = match received {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            };
             for rtcp in streaming::parse_rtcp(&buf[..n], session.sender.latest_frame_id())
             {
                 if let Rtcp::Feedback(feedback) = rtcp {

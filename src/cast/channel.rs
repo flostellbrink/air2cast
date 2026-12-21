@@ -182,6 +182,10 @@ impl Connection {
             .write(&encode(source, destination, namespace, payload))
     }
 
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.shared.sock.peer_addr()
+    }
+
     /// Closes the socket. The reader thread then ends.
     pub fn close(&self) {
         let _ = self.shared.sock.shutdown(Shutdown::Both);
