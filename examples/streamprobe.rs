@@ -60,7 +60,10 @@ fn read_adts(data: &[u8], keep_header: bool) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     let mut i = 0;
     while i + 7 <= data.len() {
-        assert!(data[i] == 0xff && data[i + 1] & 0xf0 == 0xf0, "lost ADTS sync");
+        assert!(
+            data[i] == 0xff && data[i + 1] & 0xf0 == 0xf0,
+            "lost ADTS sync"
+        );
         let protection_absent = data[i + 1] & 1 == 1;
         let len = (usize::from(data[i + 3] & 3) << 11)
             | (usize::from(data[i + 4]) << 3)
@@ -282,7 +285,8 @@ fn main() {
         .map(|s| s.parse().unwrap())
         .unwrap_or(0);
     let lead = Duration::from_millis(50 + sr_preroll_ms);
-    let frame_duration = Duration::from_secs_f64(f64::from(frame_samples) / f64::from(rate));
+    let frame_duration =
+        Duration::from_secs_f64(f64::from(frame_samples) / f64::from(rate));
     let t0_instant = Instant::now() + lead;
     let t0_unix = unix() + lead.as_secs_f64();
     println!(
