@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod events;
+pub mod fairplay;
 pub mod pairing;
 pub mod ptp;
 pub mod receiver;

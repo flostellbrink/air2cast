@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::audio::{BufferedFramer, Decryptor, Encoding};
 use super::events::Events;
+use super::fairplay;
 use super::pairing::{
     Channel, ChannelCipher, Controllers, PairSetup, PairVerify, Rejection,
 };
@@ -24,6 +25,8 @@ const BUFFER_SIZE: u64 = 8 << 20;
 /// command, which covers the Cast path so the first frames are not late.
 const START_DELAY: Duration = Duration::from_millis(270);
 const PAIRING_PIN: &str = "3939";
+/// `audioFormat` bits for 48 kHz buffered formats: AAC-LC and ALAC.
+const AUDIO_FORMAT_48K: u64 = 0x80_0000 | 0x20_0000;
 
 pub struct Server {
     receiver: Arc<Receiver>,
@@ -169,7 +172,10 @@ impl Server {
                 conn.pairing_reply(req, result, secret)
             }
             ("SETUP", _) => match self.setup(conn, req) {
-                Ok(reply) => ok().with_body(PLIST, plist::to_bytes(&reply)),
+                Ok(reply) => {
+                    log::debug(&format!("SETUP reply {reply:?}"));
+                    ok().with_body(PLIST, plist::to_bytes(&reply))
+                }
                 Err(e) => {
                     log::info(&format!("SETUP failed: {e}"));
                     Response::for_request(req, 500)
@@ -236,7 +242,10 @@ impl Server {
                 }
                 ok()
             }
-            ("POST", "/fp-setup") => Response::for_request(req, 501),
+            ("POST", "/fp-setup") => match fairplay::setup_reply(&req.body) {
+                Some(reply) => ok().with_body(OCTETS, reply),
+                None => Response::for_request(req, 400),
+            },
             _ => ok(),
         }
     }
@@ -348,7 +357,15 @@ impl Server {
                         .and_then(Value::as_bytes)
                         .and_then(|k| k.try_into().ok())
                         .ok_or_else(|| io::Error::other("SETUP has no stream key"))?;
-                    let rate = stream.get("sr").and_then(Value::as_u64).unwrap_or(44100);
+                    // macOS 27 sends no "sr", only the audioFormat bit.
+                    let rate = stream
+                        .get("sr")
+                        .and_then(Value::as_u64)
+                        .or_else(|| match field("audioFormat") {
+                            Some(f) if f & AUDIO_FORMAT_48K != 0 => Some(48000),
+                            _ => None,
+                        })
+                        .unwrap_or(44100);
                     self.player.start(Format {
                         sample_rate: rate as u32,
                     })?;
@@ -403,6 +420,11 @@ impl Server {
                         if encoding != Some(this) {
                             log::info(&format!("buffered audio encoding {this:?}"));
                             encoding = Some(this);
+                            if let Some(rate) = this.sample_rate()
+                                && let Err(e) = player.start(Format { sample_rate: rate })
+                            {
+                                log::info(&format!("cannot switch to {rate} Hz: {e}"));
+                            }
                         }
                         match this {
                             Encoding::Aac44100Stereo | Encoding::Aac48000Stereo => {
@@ -445,6 +467,13 @@ impl Connection {
             }
             Err(r) => {
                 log::info(&format!("{} pairing rejected: {:?}", self.peer, r.error));
+                let hex: String = req.body.iter().map(|b| format!("{b:02x}")).collect();
+                log::debug(&format!(
+                    "{} {} body {hex} headers {:?}",
+                    req.method,
+                    req.uri,
+                    req.headers.iter().collect::<Vec<_>>()
+                ));
                 Response::for_request(req, 200).with_body(OCTETS, r.response)
             }
         }

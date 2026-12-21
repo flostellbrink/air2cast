@@ -11,20 +11,23 @@ use air2cast::airplay::server::{Server, airplay_db};
 use air2cast::cast::device::{Device, Event};
 use air2cast::mdns::{self, Instance, Responder, Service};
 use air2cast::player::Player;
+use air2cast::shutdown;
 
 const USAGE: &str = "\
-usage: air2cast [--cast <name or id>] [--name <AirPlay name>] [--port <port>]
+usage: air2cast [--cast <name or id>] [--name <AirPlay name>] [--port <port>] [--no-ptp]
 
 Finds a Chromecast Audio on the network and offers it as an AirPlay speaker.
---cast   picks a Cast device by friendly name or ID (default: the first
-         Chromecast Audio found)
---name   the AirPlay speaker name (default: the Cast friendly name)
---port   the RTSP port (default: 7000, or any free port if it is in use)";
+--cast    picks a Cast device by friendly name or ID (default: the first
+          Chromecast Audio found)
+--name    the AirPlay speaker name (default: the Cast friendly name)
+--port    the RTSP port (default: 7000, or any free port if it is in use)
+--no-ptp  leaves UDP 319 and 320 free, for a sender on the same machine";
 
 struct Options {
     cast: Option<String>,
     name: Option<String>,
     port: Option<u16>,
+    no_ptp: bool,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -32,6 +35,7 @@ fn parse_args() -> Result<Options, String> {
         cast: None,
         name: None,
         port: None,
+        no_ptp: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -43,6 +47,7 @@ fn parse_args() -> Result<Options, String> {
                 options.port =
                     Some(value()?.parse().map_err(|_| "bad --port".to_owned())?)
             }
+            "--no-ptp" => options.no_ptp = true,
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
         }
@@ -83,6 +88,7 @@ fn bind(port: Option<u16>) -> std::io::Result<TcpListener> {
 }
 
 fn main() -> ExitCode {
+    shutdown::block_signals();
     let options = match parse_args() {
         Ok(o) => o,
         Err(msg) => {
@@ -121,7 +127,12 @@ fn main() -> ExitCode {
     let player = Player::new(device);
 
     let name = options.name.unwrap_or(cast_name);
-    let receiver = Arc::new(Receiver::new(&name, cast_id.as_bytes(), DEFAULT_FEATURES));
+    let features = std::env::var("AIR2CAST_FEATURES")
+        .ok()
+        .and_then(|f| u64::from_str_radix(f.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(DEFAULT_FEATURES);
+    let seed = format!("{cast_id}/{name}");
+    let receiver = Arc::new(Receiver::new(&name, seed.as_bytes(), features));
     let listener = match bind(options.port) {
         Ok(l) => l,
         Err(e) => {
@@ -145,7 +156,7 @@ fn main() -> ExitCode {
             txt: receiver.raop_txt(),
         },
     ];
-    let _responder = match Responder::start(&host, services) {
+    let responder = match Responder::start(&host, services) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("cannot advertise on mDNS: {e}");
@@ -153,14 +164,27 @@ fn main() -> ExitCode {
         }
     };
     eprintln!("AirPlay speaker {name} on port {port}");
+    let stopping = player.clone();
+    std::thread::spawn(move || {
+        shutdown::wait();
+        eprintln!("stopping");
+        stopping.stop();
+        drop(responder);
+        std::process::exit(0);
+    });
 
-    let clock = match Clock::start() {
-        Ok(c) => Some(c),
-        Err(e) => {
-            eprintln!(
-                "PTP ports 319 and 320 are not available ({e}); timing will be approximate"
-            );
-            None
+    // A sender on the same machine needs the PTP ports itself.
+    let clock = if options.no_ptp {
+        None
+    } else {
+        match Clock::start() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!(
+                    "PTP ports 319 and 320 are not available ({e}); timing will be approximate"
+                );
+                None
+            }
         }
     };
     let server = Arc::new(Server::new(receiver, player.clone(), clock));

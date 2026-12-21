@@ -4,3 +4,4 @@ pub mod mdns;
 pub mod player;
 pub mod plist;
 pub mod rtsp;
+pub mod shutdown;
