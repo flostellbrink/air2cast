@@ -1,3 +1,169 @@
-fn main() {
-    println!("Hello, world!");
+//! air2cast: an AirPlay 2 receiver that plays to a Chromecast Audio.
+
+use std::net::{SocketAddr, TcpListener};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use air2cast::airplay::receiver::{DEFAULT_FEATURES, Receiver};
+use air2cast::airplay::server::{Server, airplay_db};
+use air2cast::cast::device::{Device, Event};
+use air2cast::mdns::{self, Instance, Responder, Service};
+use air2cast::player::Player;
+
+const USAGE: &str = "\
+usage: air2cast [--cast <name or id>] [--name <AirPlay name>] [--port <port>]
+
+Finds a Chromecast Audio on the network and offers it as an AirPlay speaker.
+--cast   picks a Cast device by friendly name or ID (default: the first
+         Chromecast Audio found)
+--name   the AirPlay speaker name (default: the Cast friendly name)
+--port   the RTSP port (default: 7000, or any free port if it is in use)";
+
+struct Options {
+    cast: Option<String>,
+    name: Option<String>,
+    port: Option<u16>,
+}
+
+fn parse_args() -> Result<Options, String> {
+    let mut options = Options {
+        cast: None,
+        name: None,
+        port: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--cast" => options.cast = Some(value()?),
+            "--name" => options.name = Some(value()?),
+            "--port" => {
+                options.port =
+                    Some(value()?.parse().map_err(|_| "bad --port".to_owned())?)
+            }
+            "-h" | "--help" => return Err(USAGE.to_owned()),
+            other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
+        }
+    }
+    Ok(options)
+}
+
+fn matches(instance: &Instance, wanted: Option<&str>) -> bool {
+    let txt = |key| instance.txt.get_str(key).unwrap_or("");
+    match wanted {
+        Some(w) => txt("fn") == w || txt("id") == w || instance.name == w,
+        None => txt("md") == "Chromecast Audio",
+    }
+}
+
+fn find_cast_device(wanted: Option<&str>) -> Instance {
+    let mut timeout = Duration::from_secs(2);
+    loop {
+        match mdns::browse("_googlecast._tcp", timeout) {
+            Ok(found) => {
+                if let Some(instance) = found.into_iter().find(|i| matches(i, wanted)) {
+                    return instance;
+                }
+                eprintln!("no matching Cast device found yet");
+            }
+            Err(e) => eprintln!("Cast discovery failed: {e}"),
+        }
+        timeout = (timeout * 2).min(Duration::from_secs(30));
+    }
+}
+
+fn bind(port: Option<u16>) -> std::io::Result<TcpListener> {
+    match port {
+        Some(port) => TcpListener::bind(("0.0.0.0", port)),
+        None => TcpListener::bind(("0.0.0.0", 7000))
+            .or_else(|_| TcpListener::bind(("0.0.0.0", 0))),
+    }
+}
+
+fn main() -> ExitCode {
+    let options = match parse_args() {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let cast = find_cast_device(options.cast.as_deref());
+    let cast_name = cast.txt.get_str("fn").unwrap_or(&cast.name).to_owned();
+    let cast_id = cast.txt.get_str("id").unwrap_or(&cast.name).to_owned();
+    eprintln!(
+        "using Cast device {cast_name} at {}:{}",
+        cast.addr, cast.port
+    );
+
+    let (device, events) = match Device::connect(SocketAddr::new(cast.addr, cast.port)) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("cannot connect to {cast_name}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let player = Player::new(device, cast.addr);
+
+    let name = options.name.unwrap_or(cast_name);
+    let receiver = Arc::new(Receiver::new(&name, cast_id.as_bytes(), DEFAULT_FEATURES));
+    let listener = match bind(options.port) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot listen for AirPlay: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let port = listener.local_addr().map_or(0, |a| a.port());
+    let host = format!("air2cast-{}", &receiver.device_id.replace(':', "")[6..]);
+    let services = vec![
+        Service {
+            instance: name.clone(),
+            service_type: "_airplay._tcp".into(),
+            port,
+            txt: receiver.airplay_txt(None),
+        },
+        Service {
+            instance: receiver.raop_instance(),
+            service_type: "_raop._tcp".into(),
+            port,
+            txt: receiver.raop_txt(),
+        },
+    ];
+    let _responder = match Responder::start(&host, services) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("cannot advertise on mDNS: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!("AirPlay speaker {name} on port {port}");
+
+    std::thread::spawn(move || {
+        for event in events {
+            match event {
+                Event::Volume {
+                    volume,
+                    ours: false,
+                } => eprintln!(
+                    "device volume changed to {:.1} dB",
+                    airplay_db(volume.level, volume.muted)
+                ),
+                Event::App(app) => eprintln!("Cast app: {app:?}"),
+                Event::Closed => {
+                    eprintln!("Cast connection closed");
+                    std::process::exit(1);
+                }
+                Event::Volume { .. } => {}
+            }
+        }
+    });
+
+    if let Err(e) = Server::new(receiver, player).serve(listener) {
+        eprintln!("AirPlay server stopped: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }

@@ -1,0 +1,421 @@
+//! The AirPlay 2 RTSP server: pairing, SETUP of buffered audio streams, play
+//! and pause anchors, flush, and volume.
+
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::audio::{BufferedFramer, Decryptor, Encoding};
+use super::pairing::{
+    Channel, ChannelCipher, Controllers, PairSetup, PairVerify, Rejection,
+};
+use super::receiver::{Receiver, SOURCE_VERSION};
+use crate::player::{Anchor, Format, Player};
+use crate::plist::{self, Value};
+use crate::rtsp::{self, Request, Response};
+
+const PLIST: &str = "application/x-apple-binary-plist";
+const OCTETS: &str = "application/octet-stream";
+const BUFFER_SIZE: u64 = 8 << 20;
+/// Without a shared clock, playback starts this long after the play
+/// command, which covers the Cast path so the first frames are not late.
+const START_DELAY: Duration = Duration::from_millis(270);
+const PAIRING_PIN: &str = "3939";
+
+pub struct Server {
+    receiver: Arc<Receiver>,
+    player: Player,
+}
+
+/// AirPlay volume (-30 dB to 0 dB, -144 for mute) to Cast volume.
+pub fn cast_level(db: f64) -> Option<f64> {
+    if db <= -144.0 {
+        return None;
+    }
+    Some(((db + 30.0) / 30.0).clamp(0.0, 1.0))
+}
+
+/// Cast volume to AirPlay volume, the inverse of [`cast_level`].
+pub fn airplay_db(level: f64, muted: bool) -> f64 {
+    if muted {
+        -144.0
+    } else {
+        level.clamp(0.0, 1.0) * 30.0 - 30.0
+    }
+}
+
+impl Server {
+    pub fn new(receiver: Arc<Receiver>, player: Player) -> Self {
+        Self { receiver, player }
+    }
+
+    /// Accepts RTSP connections until the listener fails.
+    pub fn serve(self, listener: TcpListener) -> io::Result<()> {
+        let server = Arc::new(self);
+        loop {
+            let (sock, peer) = listener.accept()?;
+            let server = server.clone();
+            std::thread::Builder::new()
+                .name(format!("rtsp {peer}"))
+                .spawn(move || {
+                    if let Err(e) = server.connection(sock) {
+                        log::debug(&format!("rtsp {peer}: {e}"));
+                    }
+                })?;
+        }
+    }
+
+    fn connection(&self, mut sock: TcpStream) -> io::Result<()> {
+        sock.set_nodelay(true)?;
+        let peer = sock.peer_addr()?;
+        let local_ip = sock.local_addr()?.ip().to_string();
+        log::info(&format!("connection from {peer}"));
+        let mut conn = Connection {
+            setup: PairSetup::new(PAIRING_PIN),
+            verify: PairVerify::new(),
+            controllers: Controllers::new(),
+            cipher: None,
+            next_secret: None,
+            secret: None,
+            peer: peer.to_string(),
+            local_ip,
+        };
+        let mut raw = Vec::new();
+        let mut plain = Vec::new();
+        let mut chunk = vec![0u8; 16384];
+        loop {
+            let n = sock.read(&mut chunk)?;
+            if n == 0 {
+                log::info(&format!("{peer} closed the connection"));
+                return Ok(());
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            match &mut conn.cipher {
+                Some(cipher) => {
+                    while let Some(pt) = cipher.decrypt(&mut raw).map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}"))
+                    })? {
+                        plain.extend_from_slice(&pt);
+                    }
+                }
+                None => plain.append(&mut raw),
+            }
+            while let Some((req, used)) = rtsp::parse_request(&plain)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            {
+                plain.drain(..used);
+                let mut resp = self.respond(&mut conn, &req);
+                resp.headers
+                    .set("Server", format!("AirTunes/{SOURCE_VERSION}"));
+                let bytes = resp.to_bytes();
+                let bytes = match &mut conn.cipher {
+                    Some(cipher) => cipher.encrypt(&bytes),
+                    None => bytes,
+                };
+                sock.write_all(&bytes)?;
+                if let Some(secret) = conn.next_secret.take() {
+                    conn.cipher =
+                        Some(ChannelCipher::receiver(Channel::Control, &secret));
+                    conn.secret = Some(secret);
+                }
+            }
+        }
+    }
+
+    fn respond(&self, conn: &mut Connection, req: &Request) -> Response {
+        log::debug(&format!("{} {} {}", conn.peer, req.method, req.uri));
+        let ok = || Response::for_request(req, 200);
+        match (req.method.as_str(), req.uri.as_str()) {
+            ("GET", "/info") => {
+                let db = self
+                    .player
+                    .device()
+                    .volume()
+                    .map_or(-15.0, |v| airplay_db(v.level, v.muted));
+                ok().with_body(
+                    PLIST,
+                    plist::to_bytes(&self.receiver.info(&conn.peer, db)),
+                )
+            }
+            ("POST", "/pair-setup") => {
+                let result = conn.setup.handle(
+                    &req.body,
+                    &self.receiver.identity,
+                    &mut conn.controllers,
+                );
+                let secret = conn.setup.session_secret().map(<[u8]>::to_vec);
+                conn.pairing_reply(req, result, secret)
+            }
+            ("POST", "/pair-verify") => {
+                let result = conn.verify.handle(&req.body, &self.receiver.identity, None);
+                let secret = conn.verify.shared_secret().map(<[u8]>::to_vec);
+                conn.pairing_reply(req, result, secret)
+            }
+            ("SETUP", _) => match self.setup(conn, req) {
+                Ok(reply) => ok().with_body(PLIST, plist::to_bytes(&reply)),
+                Err(e) => {
+                    log::info(&format!("SETUP failed: {e}"));
+                    Response::for_request(req, 500)
+                }
+            },
+            ("SETRATEANCHORTIME", _) => {
+                let body =
+                    plist::from_bytes(&req.body).unwrap_or(Value::Dict(Vec::new()));
+                let rate = body.get("rate").and_then(Value::as_u64).unwrap_or(0);
+                if rate & 1 == 1 {
+                    let rtp = body.get("rtpTime").and_then(Value::as_u64).unwrap_or(0);
+                    self.player.set_anchor(Some(Anchor {
+                        rtp: rtp as u32,
+                        at: Instant::now() + START_DELAY,
+                    }));
+                    log::info("play");
+                } else {
+                    self.player.set_anchor(None);
+                    log::info("pause");
+                }
+                ok()
+            }
+            ("FLUSHBUFFERED", _) => {
+                let body =
+                    plist::from_bytes(&req.body).unwrap_or(Value::Dict(Vec::new()));
+                let until = body.get("flushUntilTS").and_then(Value::as_u64);
+                self.player.flush(until.map(|ts| ts as u32));
+                ok()
+            }
+            ("SET_PARAMETER", _) => {
+                let text = String::from_utf8_lossy(&req.body);
+                if let Some(db) = text
+                    .strip_prefix("volume:")
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                {
+                    self.set_volume(db);
+                }
+                ok()
+            }
+            ("GET_PARAMETER", _) => {
+                let db = self
+                    .player
+                    .device()
+                    .volume()
+                    .map_or(-15.0, |v| airplay_db(v.level, v.muted));
+                ok().with_body(
+                    "text/parameters",
+                    format!("volume: {db:.6}\r\n").into_bytes(),
+                )
+            }
+            ("TEARDOWN", _) => {
+                let body =
+                    plist::from_bytes(&req.body).unwrap_or(Value::Dict(Vec::new()));
+                if body.get("streams").is_some() {
+                    self.player.set_anchor(None);
+                    self.player.flush(None);
+                } else {
+                    self.player.stop();
+                }
+                ok()
+            }
+            ("POST", "/fp-setup") => Response::for_request(req, 501),
+            _ => ok(),
+        }
+    }
+
+    fn set_volume(&self, db: f64) {
+        let device = self.player.device();
+        let result = match cast_level(db) {
+            None => device.set_muted(true),
+            Some(level) => {
+                if device.volume().is_some_and(|v| v.muted) {
+                    let _ = device.set_muted(false);
+                }
+                device.set_volume(level)
+            }
+        };
+        if let Err(e) = result {
+            log::info(&format!("volume change failed: {e}"));
+        }
+    }
+
+    fn setup(&self, conn: &mut Connection, req: &Request) -> io::Result<Value> {
+        let body = plist::from_bytes(&req.body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let Some(streams) = body.get("streams").and_then(Value::as_array) else {
+            let listener = TcpListener::bind(("0.0.0.0", 0))?;
+            let event_port = listener.local_addr()?.port();
+            std::thread::Builder::new()
+                .name("events".into())
+                .spawn(move || {
+                    if let Ok((sock, _)) = listener.accept() {
+                        drain(sock);
+                    }
+                })?;
+            return Ok(Value::from([
+                ("eventPort", Value::from(u64::from(event_port))),
+                ("timingPort", Value::from(0u64)),
+                (
+                    "timingPeerInfo",
+                    Value::from([
+                        (
+                            "Addresses",
+                            Value::from(vec![Value::from(conn.local_ip.as_str())]),
+                        ),
+                        ("ID", Value::from(conn.local_ip.as_str())),
+                    ]),
+                ),
+            ]));
+        };
+        let mut replies = Vec::new();
+        for stream in streams {
+            let kind = stream.get("type").and_then(Value::as_u64).unwrap_or(0);
+            let control = UdpSocket::bind(("0.0.0.0", 0))?;
+            let control_port = control.local_addr()?.port();
+            std::thread::spawn(move || drain_udp(control));
+            let data_port = match kind {
+                103 => {
+                    let key: [u8; 32] = stream
+                        .get("shk")
+                        .and_then(Value::as_bytes)
+                        .and_then(|k| k.try_into().ok())
+                        .ok_or_else(|| io::Error::other("SETUP has no stream key"))?;
+                    let rate = stream.get("sr").and_then(Value::as_u64).unwrap_or(44100);
+                    self.player.start(Format {
+                        sample_rate: rate as u32,
+                    })?;
+                    self.buffered_stream(key)?
+                }
+                _ => {
+                    log::info(&format!(
+                        "stream type {kind} is not supported yet: {stream:?}"
+                    ));
+                    let sock = UdpSocket::bind(("0.0.0.0", 0))?;
+                    let port = sock.local_addr()?.port();
+                    std::thread::spawn(move || drain_udp(sock));
+                    port
+                }
+            };
+            replies.push(Value::from([
+                ("type", Value::from(kind)),
+                ("dataPort", Value::from(u64::from(data_port))),
+                ("controlPort", Value::from(u64::from(control_port))),
+                ("audioBufferSize", Value::from(BUFFER_SIZE)),
+            ]));
+        }
+        Ok(Value::from([("streams", Value::Array(replies))]))
+    }
+
+    /// Listens for the buffered audio connection and queues its frames.
+    fn buffered_stream(&self, key: [u8; 32]) -> io::Result<u16> {
+        let listener = TcpListener::bind(("0.0.0.0", 0))?;
+        let port = listener.local_addr()?.port();
+        let player = self.player.clone();
+        std::thread::Builder::new()
+            .name("buffered-audio".into())
+            .spawn(move || {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let decryptor = Decryptor::new(&key);
+                let mut framer = BufferedFramer::default();
+                let mut chunk = vec![0u8; 65536];
+                let mut encoding = None;
+                while let Ok(n) = sock.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    framer.push(&chunk[..n]);
+                    while let Some(packet) = framer.next_packet() {
+                        let Ok(packet) = decryptor.decrypt_buffered(&packet) else {
+                            log::debug("buffered packet failed to decrypt");
+                            continue;
+                        };
+                        let this = Encoding::from_ssrc(packet.ssrc);
+                        if encoding != Some(this) {
+                            log::info(&format!("buffered audio encoding {this:?}"));
+                            encoding = Some(this);
+                        }
+                        match this {
+                            Encoding::Aac44100Stereo | Encoding::Aac48000Stereo => {
+                                player.push(packet.timestamp, packet.payload);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            })?;
+        Ok(port)
+    }
+}
+
+struct Connection {
+    setup: PairSetup,
+    verify: PairVerify,
+    controllers: Controllers,
+    cipher: Option<ChannelCipher>,
+    next_secret: Option<Vec<u8>>,
+    secret: Option<Vec<u8>>,
+    peer: String,
+    local_ip: String,
+}
+
+impl Connection {
+    fn pairing_reply(
+        &mut self,
+        req: &Request,
+        result: Result<Vec<u8>, Rejection>,
+        secret: Option<Vec<u8>>,
+    ) -> Response {
+        match result {
+            Ok(body) => {
+                if secret.is_some() {
+                    log::info(&format!("{} paired", self.peer));
+                }
+                self.next_secret = secret;
+                Response::for_request(req, 200).with_body(OCTETS, body)
+            }
+            Err(r) => {
+                log::info(&format!("{} pairing rejected: {:?}", self.peer, r.error));
+                Response::for_request(req, 200).with_body(OCTETS, r.response)
+            }
+        }
+    }
+}
+
+fn drain(mut sock: TcpStream) {
+    let mut buf = [0u8; 4096];
+    while matches!(sock.read(&mut buf), Ok(n) if n > 0) {}
+}
+
+fn drain_udp(sock: UdpSocket) {
+    let mut buf = [0u8; 2048];
+    while sock.recv(&mut buf).is_ok() {}
+}
+
+mod log {
+    pub fn info(msg: &str) {
+        eprintln!("{msg}");
+    }
+
+    pub fn debug(msg: &str) {
+        if std::env::var_os("AIR2CAST_DEBUG").is_some() {
+            eprintln!("{msg}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_mapping_round_trips() {
+        assert_eq!(cast_level(-144.0), None);
+        assert_eq!(cast_level(0.0), Some(1.0));
+        assert_eq!(cast_level(-30.0), Some(0.0));
+        assert_eq!(cast_level(-50.0), Some(0.0));
+        for db in [-30.0, -22.5, -15.0, -3.0, 0.0] {
+            let level = cast_level(db).unwrap();
+            assert!((airplay_db(level, false) - db).abs() < 1e-9);
+        }
+        assert_eq!(airplay_db(0.5, true), -144.0);
+    }
+}
