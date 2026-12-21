@@ -3,7 +3,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
@@ -43,18 +45,29 @@ impl Channel {
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
             .with_no_client_auth();
         let name = ServerName::IpAddress(addr.ip().into());
-        let conn = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+        let conn =
+            ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
         let tcp = TcpStream::connect_timeout(&addr, timeout)?;
         tcp.set_nodelay(true)?;
         let mut stream = StreamOwned::new(conn, tcp);
         while stream.conn.is_handshaking() {
             stream.conn.complete_io(&mut stream.sock)?;
         }
-        Ok(Self { stream, buf: Vec::new() })
+        Ok(Self {
+            stream,
+            buf: Vec::new(),
+        })
     }
 
-    pub fn send(&mut self, source: &str, destination: &str, namespace: &str, payload: &str) -> io::Result<()> {
-        self.stream.write_all(&encode(source, destination, namespace, payload))?;
+    pub fn send(
+        &mut self,
+        source: &str,
+        destination: &str,
+        namespace: &str,
+        payload: &str,
+    ) -> io::Result<()> {
+        self.stream
+            .write_all(&encode(source, destination, namespace, payload))?;
         self.stream.flush()
     }
 
@@ -79,7 +92,11 @@ impl Channel {
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -91,13 +108,17 @@ impl Channel {
         }
         let len = u32::from_be_bytes(self.buf[..4].try_into().unwrap()) as usize;
         if len > MAX_MESSAGE {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "cast frame too large"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cast frame too large",
+            ));
         }
         if self.buf.len() < 4 + len {
             return Ok(None);
         }
-        let msg = decode(&self.buf[4..4 + len])
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad cast message"))?;
+        let msg = decode(&self.buf[4..4 + len]).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "bad cast message")
+        })?;
         self.buf.drain(..4 + len);
         Ok(Some(msg))
     }
@@ -118,7 +139,12 @@ fn put_str(out: &mut Vec<u8>, field: u64, s: &str) {
 }
 
 /// Encodes a length-prefixed `CastMessage` with a UTF-8 payload.
-pub fn encode(source: &str, destination: &str, namespace: &str, payload: &str) -> Vec<u8> {
+pub fn encode(
+    source: &str,
+    destination: &str,
+    namespace: &str,
+    payload: &str,
+) -> Vec<u8> {
     let mut m = vec![0, 0, 0, 0];
     put_varint(&mut m, 1 << 3);
     put_varint(&mut m, 0);
@@ -215,7 +241,9 @@ impl ServerCertVerifier for AcceptAnyCert {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        provider().signature_verification_algorithms.supported_schemes()
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -225,7 +253,12 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let framed = encode("sender-0", "receiver-0", NS_RECEIVER, r#"{"type":"GET_STATUS"}"#);
+        let framed = encode(
+            "sender-0",
+            "receiver-0",
+            NS_RECEIVER,
+            r#"{"type":"GET_STATUS"}"#,
+        );
         let len = u32::from_be_bytes(framed[..4].try_into().unwrap()) as usize;
         assert_eq!(len, framed.len() - 4);
         let msg = decode(&framed[4..]).unwrap();

@@ -17,7 +17,10 @@ const RATE: u32 = 48000;
 const CHUNK_MS: u32 = 10;
 
 fn unix() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
 }
 
 fn wav_header() -> Vec<u8> {
@@ -46,8 +49,10 @@ fn serve(listener: TcpListener, secs: u64) {
         line.clear();
     }
     println!("http connection from {peer} at unix {:.3}", unix());
-    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nConnection: close\r\n\r\n")
-        .unwrap();
+    sock.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
     sock.write_all(&wav_header()).unwrap();
 
     let frames_per_chunk = (RATE * CHUNK_MS / 1000) as u64;
@@ -58,12 +63,20 @@ fn serve(listener: TcpListener, secs: u64) {
         for f in frame..frame + frames_per_chunk {
             let t = f as f64 / f64::from(RATE);
             let on = f % u64::from(RATE) < u64::from(RATE) / 10;
-            let v = if on { (0.5 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin() * 32767.0) as i16 } else { 0 };
+            let v = if on {
+                (0.5 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin() * 32767.0) as i16
+            } else {
+                0
+            };
             buf.extend_from_slice(&v.to_le_bytes());
             buf.extend_from_slice(&v.to_le_bytes());
         }
-        if frame % u64::from(RATE) == 0 {
-            println!("beep {} sent at unix {:.4}", frame / u64::from(RATE), unix());
+        if frame.is_multiple_of(u64::from(RATE)) {
+            println!(
+                "beep {} sent at unix {:.4}",
+                frame / u64::from(RATE),
+                unix()
+            );
         }
         if sock.write_all(&buf).is_err() {
             println!("http closed at unix {:.3}", unix());
@@ -92,7 +105,8 @@ fn main() {
     let server = std::thread::spawn(move || serve(listener, secs));
 
     let mut ch = Channel::connect(addr, Duration::from_secs(3)).unwrap();
-    ch.send(SENDER, "receiver-0", NS_CONNECTION, r#"{"type":"CONNECT"}"#).unwrap();
+    ch.send(SENDER, "receiver-0", NS_CONNECTION, r#"{"type":"CONNECT"}"#)
+        .unwrap();
     ch.send(
         SENDER,
         "receiver-0",
@@ -105,9 +119,10 @@ fn main() {
     let (transport, session) = loop {
         let msg = ch.recv(deadline).unwrap().expect("app did not launch");
         let v: Value = serde_json::from_str(&msg.payload).unwrap_or(Value::Null);
-        let app = v["status"]["applications"]
-            .as_array()
-            .and_then(|a| a.iter().find(|app| app["appId"] == APP_ID && app["transportId"].is_string()));
+        let app = v["status"]["applications"].as_array().and_then(|a| {
+            a.iter()
+                .find(|app| app["appId"] == APP_ID && app["transportId"].is_string())
+        });
         if let Some(app) = app {
             break (
                 app["transportId"].as_str().unwrap().to_owned(),
@@ -115,7 +130,8 @@ fn main() {
             );
         }
     };
-    ch.send(SENDER, &transport, NS_CONNECTION, r#"{"type":"CONNECT"}"#).unwrap();
+    ch.send(SENDER, &transport, NS_CONNECTION, r#"{"type":"CONNECT"}"#)
+        .unwrap();
 
     let load = json!({
         "type": "LOAD",
@@ -124,7 +140,8 @@ fn main() {
         "media": {"contentId": url, "contentType": "audio/wav", "streamType": "LIVE"},
     });
     println!("LOAD sent at unix {:.3}", unix());
-    ch.send(SENDER, &transport, NS_MEDIA, &load.to_string()).unwrap();
+    ch.send(SENDER, &transport, NS_MEDIA, &load.to_string())
+        .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(secs + 2);
     while let Some(msg) = ch.recv(deadline).unwrap() {

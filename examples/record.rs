@@ -31,12 +31,18 @@ fn main() {
     let device = host
         .input_devices()
         .unwrap()
-        .find(|d| d.description().is_ok_and(|desc| desc.name().contains(&want)))
+        .find(|d| {
+            d.description()
+                .is_ok_and(|desc| desc.name().contains(&want))
+        })
         .expect("no matching input device");
     let config = device.default_input_config().unwrap();
     let rate = config.sample_rate();
     let channels = config.channels() as usize;
-    eprintln!("device {:?}, config {config:?}", device.description().unwrap().name());
+    eprintln!(
+        "device {:?}, config {config:?}",
+        device.description().unwrap().name()
+    );
 
     let state = Arc::new(Mutex::new(State::default()));
     let st = state.clone();
@@ -44,7 +50,10 @@ fn main() {
         .build_input_stream(
             config.into(),
             move |data: &[f32], info: &cpal::InputCallbackInfo| {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs_f64();
                 let ts = info.timestamp();
                 let capture_ns = ts.capture.as_nanos();
                 let mut s = st.lock().unwrap();
@@ -80,8 +89,15 @@ fn main() {
     let span = (s.last_capture_ns - s.first_capture_ns) as f64 / 1e9;
     println!("rate {rate}");
     println!("effective_rate {:.4}", s.last_buffer_start as f64 / span);
-    println!("first_sample_unix {:.6}", s.first_capture_unix.unwrap_or(0.0));
-    println!("frames {} ({:.3} s)", s.samples.len(), s.samples.len() as f64 / f64::from(rate));
+    println!(
+        "first_sample_unix {:.6}",
+        s.first_capture_unix.unwrap_or(0.0)
+    );
+    println!(
+        "frames {} ({:.3} s)",
+        s.samples.len(),
+        s.samples.len() as f64 / f64::from(rate)
+    );
     println!(
         "device_clock_span {:.3} s, timing gaps {}",
         (s.last_capture_ns - s.first_capture_ns) as f64 / 1e9,

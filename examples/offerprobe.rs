@@ -10,7 +10,11 @@ use serde_json::{Value, json};
 const APP_ID: &str = "85CDB22F";
 const SENDER: &str = "sender-0";
 
-fn wait_for(ch: &mut Channel, secs: u64, mut pred: impl FnMut(&Value) -> bool) -> Option<Value> {
+fn wait_for(
+    ch: &mut Channel,
+    secs: u64,
+    mut pred: impl FnMut(&Value) -> bool,
+) -> Option<Value> {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while let Some(msg) = ch.recv(deadline).unwrap() {
         let v: Value = serde_json::from_str(&msg.payload).unwrap_or(Value::Null);
@@ -48,7 +52,8 @@ fn main() {
     let ip = std::env::args().nth(1).expect("usage: offerprobe <ip>");
     let addr: SocketAddr = format!("{ip}:8009").parse().unwrap();
     let mut ch = Channel::connect(addr, Duration::from_secs(3)).unwrap();
-    ch.send(SENDER, "receiver-0", NS_CONNECTION, r#"{"type":"CONNECT"}"#).unwrap();
+    ch.send(SENDER, "receiver-0", NS_CONNECTION, r#"{"type":"CONNECT"}"#)
+        .unwrap();
     ch.send(
         SENDER,
         "receiver-0",
@@ -59,9 +64,10 @@ fn main() {
     let t0 = Instant::now();
     let status = wait_for(&mut ch, 10, |v| {
         v["type"] == "RECEIVER_STATUS"
-            && v["status"]["applications"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|app| app["appId"] == APP_ID && app["transportId"].is_string()))
+            && v["status"]["applications"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|app| app["appId"] == APP_ID && app["transportId"].is_string())
+            })
     })
     .expect("app did not launch");
     println!("launched in {:?}", t0.elapsed());
@@ -75,11 +81,18 @@ fn main() {
     println!("app: {app}");
     let transport = app["transportId"].as_str().unwrap().to_owned();
     let session = app["sessionId"].as_str().unwrap().to_owned();
-    ch.send(SENDER, &transport, NS_CONNECTION, r#"{"type":"CONNECT"}"#).unwrap();
+    ch.send(SENDER, &transport, NS_CONNECTION, r#"{"type":"CONNECT"}"#)
+        .unwrap();
 
     let variants: Vec<(&str, Value)> = vec![
-        ("opus 48k 2ch 400ms aes", stream("opus", 48000, 2, 400, true)),
-        ("opus 48k 2ch 400ms plain", stream("opus", 48000, 2, 400, false)),
+        (
+            "opus 48k 2ch 400ms aes",
+            stream("opus", 48000, 2, 400, true),
+        ),
+        (
+            "opus 48k 2ch 400ms plain",
+            stream("opus", 48000, 2, 400, false),
+        ),
         ("opus 48k 2ch 0ms aes", stream("opus", 48000, 2, 0, true)),
         ("opus 48k 2ch 20ms aes", stream("opus", 48000, 2, 20, true)),
         ("opus 44.1k 2ch aes", stream("opus", 44100, 2, 400, true)),
@@ -100,7 +113,8 @@ fn main() {
             "offer": {"castMode": "mirroring", "supportedStreams": [s]},
         });
         let t = Instant::now();
-        ch.send(SENDER, &transport, NS_WEBRTC, &offer.to_string()).unwrap();
+        ch.send(SENDER, &transport, NS_WEBRTC, &offer.to_string())
+            .unwrap();
         let answer = wait_for(&mut ch, 5, |v| v["seqNum"] == seq);
         match answer {
             Some(a) => println!("{label}: {:?} {a}", t.elapsed()),

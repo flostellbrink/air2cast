@@ -18,7 +18,10 @@ const RATE: u32 = 48000;
 const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
 
 fn unix() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
 }
 
 fn ntp(unix: f64) -> u64 {
@@ -112,7 +115,9 @@ fn describe_rtcp(buf: &[u8]) -> String {
                 let ckpt = body[12];
                 let losses = body[13];
                 let delay = u16::from_be_bytes([body[14], body[15]]);
-                out.push(format!("CAST ckpt={ckpt} losses={losses} playout_delay={delay}ms"));
+                out.push(format!(
+                    "CAST ckpt={ckpt} losses={losses} playout_delay={delay}ms"
+                ));
             }
             204 if subtype == 2 && body.len() >= 8 => {
                 let mut j = 8;
@@ -156,8 +161,12 @@ fn main() {
     let file = args.next().expect(usage);
     let delay: u32 = args.next().expect(usage).parse().unwrap();
     let secs: f64 = args.next().expect(usage).parse().unwrap();
-    let sr_interval_ms: u64 = std::env::var("SR_INTERVAL_MS").map(|s| s.parse().unwrap()).unwrap_or(500);
-    let sr_shift: f64 = std::env::var("SR_SHIFT_MS").map(|s| s.parse::<f64>().unwrap() / 1e3).unwrap_or(0.0);
+    let sr_interval_ms: u64 = std::env::var("SR_INTERVAL_MS")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(500);
+    let sr_shift: f64 = std::env::var("SR_SHIFT_MS")
+        .map(|s| s.parse::<f64>().unwrap() / 1e3)
+        .unwrap_or(0.0);
 
     let (packets, pre_skip) = read_ogg_opus(&std::fs::read(file).unwrap());
     println!("{} opus packets, pre-skip {pre_skip}", packets.len());
@@ -166,7 +175,8 @@ fn main() {
     println!("begin_unix {:.6}", unix());
     let mut ch = Channel::connect(addr, Duration::from_secs(3)).unwrap();
     println!("connected_unix {:.6}", unix());
-    ch.send(SENDER, "receiver-0", NS_CONNECTION, r#"{"type":"CONNECT"}"#).unwrap();
+    ch.send(SENDER, "receiver-0", NS_CONNECTION, r#"{"type":"CONNECT"}"#)
+        .unwrap();
     ch.send(
         SENDER,
         "receiver-0",
@@ -178,9 +188,10 @@ fn main() {
     let (transport, session) = loop {
         let msg = ch.recv(deadline).unwrap().expect("app did not launch");
         let v: Value = serde_json::from_str(&msg.payload).unwrap_or(Value::Null);
-        let app = v["status"]["applications"]
-            .as_array()
-            .and_then(|a| a.iter().find(|app| app["appId"] == APP_ID && app["transportId"].is_string()));
+        let app = v["status"]["applications"].as_array().and_then(|a| {
+            a.iter()
+                .find(|app| app["appId"] == APP_ID && app["transportId"].is_string())
+        });
         if let Some(app) = app {
             break (
                 app["transportId"].as_str().unwrap().to_owned(),
@@ -188,7 +199,8 @@ fn main() {
             );
         }
     };
-    ch.send(SENDER, &transport, NS_CONNECTION, r#"{"type":"CONNECT"}"#).unwrap();
+    ch.send(SENDER, &transport, NS_CONNECTION, r#"{"type":"CONNECT"}"#)
+        .unwrap();
 
     let offer = json!({
         "type": "OFFER",
@@ -208,7 +220,8 @@ fn main() {
             "receiverRtcpEventLog": true,
         }]},
     });
-    ch.send(SENDER, &transport, NS_WEBRTC, &offer.to_string()).unwrap();
+    ch.send(SENDER, &transport, NS_WEBRTC, &offer.to_string())
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let answer = loop {
         let msg = ch.recv(deadline).unwrap().expect("no ANSWER");
@@ -225,7 +238,9 @@ fn main() {
     udp.set_nonblocking(true).unwrap();
 
     // Optional wake-up traffic to the discard port before the first frame.
-    let preroll_ms: u64 = std::env::var("PREROLL_MS").map(|s| s.parse().unwrap()).unwrap_or(0);
+    let preroll_ms: u64 = std::env::var("PREROLL_MS")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(0);
     let wake = UdpSocket::bind("0.0.0.0:0").unwrap();
     let wake_until = Instant::now() + Duration::from_millis(preroll_ms);
     while Instant::now() < wake_until {
@@ -234,16 +249,25 @@ fn main() {
     }
 
     // Optional sender reports before the first frame.
-    let sr_preroll_ms: u64 = std::env::var("SR_PREROLL_MS").map(|s| s.parse().unwrap()).unwrap_or(0);
+    let sr_preroll_ms: u64 = std::env::var("SR_PREROLL_MS")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(0);
     let lead = Duration::from_millis(50 + sr_preroll_ms);
     let frame_samples = 480u32;
     let t0_instant = Instant::now() + lead;
     let t0_unix = unix() + lead.as_secs_f64();
-    println!("t0_unix {t0_unix:.6} target_delay {delay} pre_skip_s {:.6}", f64::from(pre_skip) / f64::from(RATE));
+    println!(
+        "t0_unix {t0_unix:.6} target_delay {delay} pre_skip_s {:.6}",
+        f64::from(pre_skip) / f64::from(RATE)
+    );
 
     let mut seq: u16 = 0;
     let mut octets: u32 = 0;
-    let mut next_sr = if sr_preroll_ms > 0 { Instant::now() } else { t0_instant };
+    let mut next_sr = if sr_preroll_ms > 0 {
+        Instant::now()
+    } else {
+        t0_instant
+    };
     let preroll_sr_interval = Duration::from_millis(10);
     let mut next_status = t0_instant;
     let mut rtcp_buf = [0u8; 1500];
@@ -251,14 +275,19 @@ fn main() {
     let mut last_rtcp = String::new();
     // Optional test of a late start: the first frames are held back and then
     // sent as a burst.
-    let first_late_ms: u64 = std::env::var("FIRST_LATE_MS").map(|s| s.parse().unwrap()).unwrap_or(0);
+    let first_late_ms: u64 = std::env::var("FIRST_LATE_MS")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(0);
     // Optional volume changes as "seconds:level,seconds:level" after t0.
     let mut volume_steps: Vec<(Duration, f64)> = std::env::var("VOLUME_STEPS")
         .map(|s| {
             s.split(',')
                 .map(|step| {
                     let (at, level) = step.split_once(':').unwrap();
-                    (Duration::from_secs_f64(at.parse().unwrap()), level.parse().unwrap())
+                    (
+                        Duration::from_secs_f64(at.parse().unwrap()),
+                        level.parse().unwrap(),
+                    )
                 })
                 .collect()
         })
@@ -272,7 +301,8 @@ fn main() {
             volume_steps.pop();
             volume_request += 1;
             let msg = json!({"type":"SET_VOLUME","requestId":volume_request,"volume":{"level":level}});
-            ch.send(SENDER, "receiver-0", NS_RECEIVER, &msg.to_string()).unwrap();
+            ch.send(SENDER, "receiver-0", NS_RECEIVER, &msg.to_string())
+                .unwrap();
             println!("volume {level} sent at unix {:.4}", unix());
         }
         let due = (t0_instant + Duration::from_millis(10 * k as u64))
@@ -293,8 +323,17 @@ fn main() {
                 let sr_ntp = ntp(t0_unix + elapsed + sr_shift);
                 let sr = sender_report(sr_ntp, rtp_ts, u32::from(seq), octets);
                 let _ = udp.send(&sr);
-                println!("sr unix {:.6} mid {} elapsed {:.6}", unix(), (sr_ntp >> 16) as u32, elapsed);
-                next_sr += if now < t0_instant { preroll_sr_interval } else { Duration::from_millis(sr_interval_ms) };
+                println!(
+                    "sr unix {:.6} mid {} elapsed {:.6}",
+                    unix(),
+                    (sr_ntp >> 16) as u32,
+                    elapsed
+                );
+                next_sr += if now < t0_instant {
+                    preroll_sr_interval
+                } else {
+                    Duration::from_millis(sr_interval_ms)
+                };
             }
             if now >= next_status {
                 println!("unix {:.3} frame {k} rtcp: {last_rtcp}", unix());

@@ -15,8 +15,10 @@ fn main() {
     let mut raw = Vec::new();
     std::io::stdin().read_to_end(&mut raw).unwrap();
     let samples: Vec<f64> = raw
-        .chunks_exact(2)
-        .map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| f64::from(i16::from_le_bytes(b)) / 32768.0)
         .collect();
 
     let win = (rate * window_ms / 1000.0) as usize;
@@ -30,6 +32,10 @@ fn main() {
         }
         let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
         let amplitude = power.sqrt() * 2.0 / win as f64;
-        println!("{:.4} {:.2}", (i * win) as f64 / rate, 20.0 * (amplitude + 1e-12).log10());
+        println!(
+            "{:.4} {:.2}",
+            (i * win) as f64 / rate,
+            20.0 * (amplitude + 1e-12).log10()
+        );
     }
 }

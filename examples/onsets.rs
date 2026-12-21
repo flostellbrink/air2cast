@@ -14,8 +14,10 @@ fn main() {
     let mut raw = Vec::new();
     std::io::stdin().read_to_end(&mut raw).unwrap();
     let samples: Vec<f64> = raw
-        .chunks_exact(2)
-        .map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| f64::from(i16::from_le_bytes(b)) / 32768.0)
         .collect();
 
     // Goertzel magnitude over 1 ms windows.
@@ -62,7 +64,12 @@ fn main() {
                     .iter()
                     .position(|x| x.abs() >= amp)
                     .unwrap_or(win);
-                println!("{:.4} {:.1} dB {} ms", (base + off) as f64 / rate, max, i - start);
+                println!(
+                    "{:.4} {:.1} dB {} ms",
+                    (base + off) as f64 / rate,
+                    max,
+                    i - start
+                );
             }
         } else {
             i += 1;
