@@ -104,6 +104,45 @@ fn print_events(mut sock: TcpStream, secret: &[u8]) {
     }
 }
 
+const PTP_CLOCK_ID: u64 = 0xa2c0_0000_0000_0001;
+/// Our PTP master shows Unix time plus this offset.
+const MASTER_OFFSET_S: f64 = 1000.0;
+
+fn master_ns(unix: f64) -> i128 {
+    ((unix + MASTER_OFFSET_S) * 1e9) as i128
+}
+
+fn ptp_message(kind: u8, two_step: bool, seq: u16, ns: i128) -> Vec<u8> {
+    let mut m = vec![0u8; 44];
+    m[0] = kind;
+    m[1] = 2;
+    m[2..4].copy_from_slice(&44u16.to_be_bytes());
+    if two_step {
+        m[6] = 0x02;
+    }
+    m[20..28].copy_from_slice(&PTP_CLOCK_ID.to_be_bytes());
+    m[28..30].copy_from_slice(&1u16.to_be_bytes());
+    m[30..32].copy_from_slice(&seq.to_be_bytes());
+    let secs = (ns / 1_000_000_000) as u64;
+    let nanos = (ns % 1_000_000_000) as u32;
+    m[34..40].copy_from_slice(&secs.to_be_bytes()[2..]);
+    m[40..44].copy_from_slice(&nanos.to_be_bytes());
+    m
+}
+
+/// A two-step PTP master that sends Sync and Follow_Up 8 times a second.
+fn ptp_master(host: &str) {
+    let sock = std::net::UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+    let mut seq: u16 = 0;
+    loop {
+        let sent = master_ns(unix());
+        let _ = sock.send_to(&ptp_message(0x0, true, seq, 0), (host, 319));
+        let _ = sock.send_to(&ptp_message(0x8, false, seq, sent), (host, 320));
+        seq = seq.wrapping_add(1);
+        std::thread::sleep(Duration::from_millis(125));
+    }
+}
+
 fn adts_frames(data: &[u8]) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     let mut i = 0;
@@ -127,6 +166,13 @@ fn main() {
     let secs: f64 = args.next().expect(usage).parse().unwrap();
     let frames = adts_frames(&std::fs::read(file).unwrap());
     let frame_count = ((secs * f64::from(rate) / 1024.0) as usize).min(frames.len());
+    let ptp_lead: Option<f64> = std::env::var("PTP_LEAD_MS")
+        .ok()
+        .map(|ms| ms.parse::<f64>().unwrap() / 1000.0);
+    if ptp_lead.is_some() {
+        let host = addr.rsplit_once(':').unwrap().0.to_owned();
+        std::thread::spawn(move || ptp_master(&host));
+    }
 
     let t = Instant::now();
     let sock = TcpStream::connect(&addr).unwrap();
@@ -244,13 +290,30 @@ fn main() {
         sent += 1;
     }
 
-    let play_unix = unix();
-    let play = Instant::now();
-    ctl.plist(
-        "SETRATEANCHORTIME",
-        "rtsp://air2cast/1",
-        &Value::from([("rate", Value::from(1u64)), ("rtpTime", Value::from(0u64))]),
-    );
+    // With PTP_LEAD_MS, frame 0 is due that long after the play command, on
+    // the clock of our own PTP master.
+    let (play_unix, play, anchor) = match ptp_lead {
+        Some(lead) => {
+            let due = unix() + lead;
+            let ns = master_ns(due);
+            let secs = (ns / 1_000_000_000) as u64;
+            let frac = (((ns % 1_000_000_000) as u128) << 64) / 1_000_000_000;
+            let anchor = Value::from([
+                ("rate", Value::from(1u64)),
+                ("rtpTime", Value::from(0u64)),
+                ("networkTimeSecs", Value::from(secs)),
+                ("networkTimeFrac", Value::from(frac as u64)),
+                ("networkTimeTimelineID", Value::from(PTP_CLOCK_ID)),
+            ]);
+            (due, Instant::now() + Duration::from_secs_f64(lead), anchor)
+        }
+        None => (
+            unix(),
+            Instant::now(),
+            Value::from([("rate", Value::from(1u64)), ("rtpTime", Value::from(0u64))]),
+        ),
+    };
+    ctl.plist("SETRATEANCHORTIME", "rtsp://air2cast/1", &anchor);
     println!("play_unix {play_unix:.6}");
 
     let pause_at = std::env::var("PAUSE_AT")

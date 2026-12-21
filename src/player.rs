@@ -19,11 +19,13 @@ use crate::cast::streaming::{
 };
 
 const TARGET_DELAY_MS: u16 = 100;
-/// Time from the device's scheduled playout to sound at the output. Measured
-/// on a Chromecast Audio, for the first version of the pipeline.
-const DEVICE_OUTPUT_DELAY: Duration = Duration::from_millis(135);
-/// Frames go out this long before the device needs them.
-const SEND_MARGIN: Duration = Duration::from_millis(30);
+/// Time from the device's scheduled playout to sound at the output, for AAC
+/// on a Chromecast Audio. Measured with a PTP-timed test sender over 8
+/// sessions, after removing the encoder delay of the test file.
+const DEVICE_OUTPUT_DELAY: Duration = Duration::from_millis(148);
+/// Frames go out this long before the device needs them. With 30 ms, a
+/// late frame sometimes made the device add about 100 ms of delay.
+const SEND_MARGIN: Duration = Duration::from_millis(150);
 const SR_INTERVAL: Duration = Duration::from_millis(500);
 /// Fast sender reports at the start of a session, so the device sees an
 /// on-time report before the first frame (Wi-Fi power save can delay one).
