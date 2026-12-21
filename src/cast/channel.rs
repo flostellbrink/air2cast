@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rustls::client::danger::{
@@ -36,25 +36,162 @@ fn provider() -> CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
+fn handshake(
+    addr: SocketAddr,
+    timeout: Duration,
+) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+        .with_no_client_auth();
+    let name = ServerName::IpAddress(addr.ip().into());
+    let conn = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+    let tcp = TcpStream::connect_timeout(&addr, timeout)?;
+    tcp.set_nodelay(true)?;
+    tcp.set_read_timeout(Some(timeout))?;
+    let mut stream = StreamOwned::new(conn, tcp);
+    while stream.conn.is_handshaking() {
+        stream.conn.complete_io(&mut stream.sock)?;
+    }
+    stream.sock.set_read_timeout(None)?;
+    Ok(stream)
+}
+
+/// Splits a byte buffer into Cast messages. Leaves an incomplete frame in
+/// the buffer.
+fn take_frame(buf: &mut Vec<u8>) -> io::Result<Option<Message>> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let len = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+    if len > MAX_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cast frame too large",
+        ));
+    }
+    if buf.len() < 4 + len {
+        return Ok(None);
+    }
+    let msg = decode(&buf[4..4 + len])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad cast message"))?;
+    buf.drain(..4 + len);
+    Ok(Some(msg))
+}
+
+/// A Cast connection that several threads can send on. A reader thread
+/// blocks on the socket, answers heartbeat pings, and passes every other
+/// message to the receiver returned by [`Connection::connect`]. The receiver
+/// disconnects when the connection closes.
+#[derive(Clone)]
+pub struct Connection {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    tls: Mutex<ClientConnection>,
+    sock: TcpStream,
+}
+
+impl Shared {
+    fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut tls = self.tls.lock().unwrap();
+        tls.writer().write_all(bytes)?;
+        while tls.wants_write() {
+            tls.write_tls(&mut &self.sock)?;
+        }
+        Ok(())
+    }
+
+    fn read_messages(&self, tx: &mpsc::Sender<Message>) -> io::Result<()> {
+        let mut chunk = vec![0u8; 16384];
+        let mut plain = Vec::new();
+        loop {
+            let n = (&self.sock).read(&mut chunk)?;
+            if n == 0 {
+                return Ok(());
+            }
+            {
+                let mut tls = self.tls.lock().unwrap();
+                let mut input = &chunk[..n];
+                while !input.is_empty() {
+                    tls.read_tls(&mut input)?;
+                    tls.process_new_packets().map_err(io::Error::other)?;
+                }
+                let mut out = [0u8; 16384];
+                loop {
+                    match tls.reader().read(&mut out) {
+                        Ok(0) => return Ok(()),
+                        Ok(m) => plain.extend_from_slice(&out[..m]),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                while tls.wants_write() {
+                    tls.write_tls(&mut &self.sock)?;
+                }
+            }
+            while let Some(msg) = take_frame(&mut plain)? {
+                if msg.namespace == NS_HEARTBEAT && msg.payload.contains("\"PING\"") {
+                    let pong = encode(
+                        &msg.destination,
+                        &msg.source,
+                        NS_HEARTBEAT,
+                        r#"{"type":"PONG"}"#,
+                    );
+                    self.write(&pong)?;
+                } else if tx.send(msg).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+impl Connection {
+    pub fn connect(
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> io::Result<(Self, mpsc::Receiver<Message>)> {
+        let stream = handshake(addr, timeout)?;
+        let shared = Arc::new(Shared {
+            tls: Mutex::new(stream.conn),
+            sock: stream.sock,
+        });
+        let (tx, rx) = mpsc::channel();
+        let reader = shared.clone();
+        std::thread::Builder::new()
+            .name("cast-reader".into())
+            .spawn(move || {
+                let _ = reader.read_messages(&tx);
+                let _ = reader.sock.shutdown(Shutdown::Both);
+            })?;
+        Ok((Self { shared }, rx))
+    }
+
+    pub fn send(
+        &self,
+        source: &str,
+        destination: &str,
+        namespace: &str,
+        payload: &str,
+    ) -> io::Result<()> {
+        self.shared
+            .write(&encode(source, destination, namespace, payload))
+    }
+
+    /// Closes the socket. The reader thread then ends.
+    pub fn close(&self) {
+        let _ = self.shared.sock.shutdown(Shutdown::Both);
+    }
+}
+
 impl Channel {
     pub fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<Self> {
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(io::Error::other)?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-            .with_no_client_auth();
-        let name = ServerName::IpAddress(addr.ip().into());
-        let conn =
-            ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
-        let tcp = TcpStream::connect_timeout(&addr, timeout)?;
-        tcp.set_nodelay(true)?;
-        let mut stream = StreamOwned::new(conn, tcp);
-        while stream.conn.is_handshaking() {
-            stream.conn.complete_io(&mut stream.sock)?;
-        }
         Ok(Self {
-            stream,
+            stream: handshake(addr, timeout)?,
             buf: Vec::new(),
         })
     }
@@ -76,7 +213,7 @@ impl Channel {
     pub fn recv(&mut self, deadline: Instant) -> io::Result<Option<Message>> {
         let mut chunk = [0u8; 16384];
         loop {
-            if let Some(msg) = self.take_frame()? {
+            if let Some(msg) = take_frame(&mut self.buf)? {
                 if msg.namespace == NS_HEARTBEAT && msg.payload.contains("\"PING\"") {
                     let (src, dst) = (msg.destination.clone(), msg.source.clone());
                     self.send(&src, &dst, NS_HEARTBEAT, r#"{"type":"PONG"}"#)?;
@@ -100,27 +237,6 @@ impl Channel {
                 Err(e) => return Err(e),
             }
         }
-    }
-
-    fn take_frame(&mut self) -> io::Result<Option<Message>> {
-        if self.buf.len() < 4 {
-            return Ok(None);
-        }
-        let len = u32::from_be_bytes(self.buf[..4].try_into().unwrap()) as usize;
-        if len > MAX_MESSAGE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "cast frame too large",
-            ));
-        }
-        if self.buf.len() < 4 + len {
-            return Ok(None);
-        }
-        let msg = decode(&self.buf[4..4 + len]).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "bad cast message")
-        })?;
-        self.buf.drain(..4 + len);
-        Ok(Some(msg))
     }
 }
 
