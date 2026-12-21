@@ -163,7 +163,9 @@ fn main() {
     println!("{} opus packets, pre-skip {pre_skip}", packets.len());
 
     let addr: SocketAddr = format!("{ip}:8009").parse().unwrap();
+    println!("begin_unix {:.6}", unix());
     let mut ch = Channel::connect(addr, Duration::from_secs(3)).unwrap();
+    println!("connected_unix {:.6}", unix());
     ch.send(SENDER, "receiver-0", NS_CONNECTION, r#"{"type":"CONNECT"}"#).unwrap();
     ch.send(
         SENDER,
@@ -250,7 +252,29 @@ fn main() {
     // Optional test of a late start: the first frames are held back and then
     // sent as a burst.
     let first_late_ms: u64 = std::env::var("FIRST_LATE_MS").map(|s| s.parse().unwrap()).unwrap_or(0);
+    // Optional volume changes as "seconds:level,seconds:level" after t0.
+    let mut volume_steps: Vec<(Duration, f64)> = std::env::var("VOLUME_STEPS")
+        .map(|s| {
+            s.split(',')
+                .map(|step| {
+                    let (at, level) = step.split_once(':').unwrap();
+                    (Duration::from_secs_f64(at.parse().unwrap()), level.parse().unwrap())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    volume_steps.reverse();
+    let mut volume_request = 100;
     for (k, payload) in packets.iter().take(total).enumerate() {
+        if let Some(&(at, level)) = volume_steps.last()
+            && Instant::now() >= t0_instant + at
+        {
+            volume_steps.pop();
+            volume_request += 1;
+            let msg = json!({"type":"SET_VOLUME","requestId":volume_request,"volume":{"level":level}});
+            ch.send(SENDER, "receiver-0", NS_RECEIVER, &msg.to_string()).unwrap();
+            println!("volume {level} sent at unix {:.4}", unix());
+        }
         let due = (t0_instant + Duration::from_millis(10 * k as u64))
             .max(t0_instant + Duration::from_millis(first_late_ms));
         loop {

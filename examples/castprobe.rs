@@ -16,8 +16,10 @@ fn main() {
     let addr: SocketAddr = format!("{ip}:8009").parse().unwrap();
     let start = Instant::now();
     let mut ch = Channel::connect(addr, Duration::from_secs(3)).unwrap();
-    let ms = |start: Instant| start.elapsed().as_secs_f64() * 1e3;
-    println!("{:>7.1}ms connected", ms(start));
+    let unix_ms = || {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1e3
+    };
+    println!("{:.1} connected", unix_ms());
 
     let mut sends = vec![
         (NS_CONNECTION.to_owned(), r#"{"type":"CONNECT"}"#.to_owned()),
@@ -26,11 +28,11 @@ fn main() {
     sends.extend(extra.chunks(2).map(|p| (p[0].clone(), p[1].clone())));
     for (ns, payload) in &sends {
         ch.send("sender-0", "receiver-0", ns, payload).unwrap();
-        println!("{:>7.1}ms > {ns} {payload}", ms(start));
+        println!("{:.1} > {ns} {payload}", unix_ms());
     }
 
     let deadline = start + Duration::from_secs(secs);
     while let Some(msg) = ch.recv(deadline).unwrap() {
-        println!("{:>7.1}ms < {} {} {}", ms(start), msg.source, msg.namespace, msg.payload);
+        println!("{:.1} < {} {} {}", unix_ms(), msg.source, msg.namespace, msg.payload);
     }
 }
