@@ -102,6 +102,28 @@ impl Drop for Browser {
     }
 }
 
+/// Returns the first instance of `service_type` that `matches` accepts, as
+/// soon as it is resolved, or `None` after `timeout`.
+pub fn find(
+    service_type: &str,
+    timeout: Duration,
+    mut matches: impl FnMut(&Instance) -> bool,
+) -> io::Result<Option<Instance>> {
+    let browser = Browser::start(service_type)?;
+    let deadline = Instant::now() + timeout;
+    while let Ok(event) = browser
+        .events
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        if let Event::Added(i) | Event::Updated(i) = event
+            && matches(&i)
+        {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
 /// Returns the instances of `service_type` found within `timeout`.
 pub fn browse(service_type: &str, timeout: Duration) -> io::Result<Vec<Instance>> {
     let browser = Browser::start(service_type)?;

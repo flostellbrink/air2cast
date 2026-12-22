@@ -64,18 +64,14 @@ fn matches(instance: &Instance, wanted: Option<&str>) -> bool {
 }
 
 fn find_cast_device(wanted: Option<&str>) -> Instance {
-    let mut timeout = Duration::from_secs(2);
+    let mut timeout = Duration::from_secs(5);
     loop {
-        match mdns::browse("_googlecast._tcp", timeout) {
-            Ok(found) => {
-                if let Some(instance) = found.into_iter().find(|i| matches(i, wanted)) {
-                    return instance;
-                }
-                eprintln!("no matching Cast device found yet");
-            }
+        match mdns::find("_googlecast._tcp", timeout, |i| matches(i, wanted)) {
+            Ok(Some(instance)) => return instance,
+            Ok(None) => eprintln!("no matching Cast device found yet"),
             Err(e) => eprintln!("Cast discovery failed: {e}"),
         }
-        timeout = (timeout * 2).min(Duration::from_secs(30));
+        timeout = (timeout * 2).min(Duration::from_secs(60));
     }
 }
 
@@ -111,11 +107,11 @@ fn main() -> ExitCode {
         if let Some(addr) = found.lock().unwrap().take() {
             return Some(addr);
         }
-        mdns::browse("_googlecast._tcp", Duration::from_secs(3))
-            .ok()?
-            .into_iter()
-            .find(|i| i.txt.get_str("id") == Some(id.as_str()))
-            .map(|i| SocketAddr::new(i.addr, i.port))
+        mdns::find("_googlecast._tcp", Duration::from_secs(3), |i| {
+            i.txt.get_str("id") == Some(id.as_str())
+        })
+        .ok()?
+        .map(|i| SocketAddr::new(i.addr, i.port))
     };
     let (device, events) = match Device::connect(resolve) {
         Ok(d) => d,

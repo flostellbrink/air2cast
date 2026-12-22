@@ -6,6 +6,6 @@ mod dns;
 mod net;
 mod responder;
 
-pub use browser::{Browser, Event, Instance, browse};
+pub use browser::{Browser, Event, Instance, browse, find};
 pub use dns::Txt;
 pub use responder::{Responder, Service};
