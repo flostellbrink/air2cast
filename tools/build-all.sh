@@ -33,6 +33,7 @@ zig_targets=(
   "arm-unknown-linux-musleabihf arm-linux-musleabihf arm1176jzf_s rust-lld"
   "x86_64-unknown-linux-musl x86_64-linux-musl x86_64 rust-lld"
   "x86_64-pc-windows-gnu x86_64-windows-gnu x86_64 zig"
+  "aarch64-pc-windows-gnullvm aarch64-windows-gnu generic zig"
 )
 mac_targets=(aarch64-apple-darwin x86_64-apple-darwin)
 
@@ -50,14 +51,15 @@ for entry in "${zig_targets[@]}"; do
   cc="$tools/cc/$target-cc"
   # cc-rs adds --target with the Rust triple, which Zig does not accept.
   # On Windows, Rust asks for libgcc and the MinGW runtime; Zig links its
-  # own instead.
+  # own instead. After -Bdynamic, Zig finds only DLLs, not the import
+  # library of windows-sys.
   cat > "$cc" <<EOF
 #!/bin/sh
 for arg; do
   shift
   case "\$arg" in
     --target=*|-lgcc|-lgcc_s|-lmsvcrt|-lmingwex|-lmingw32|-l:libpthread.a) ;;
-    -Wl,--disable-auto-image-base) ;;
+    -Wl,--disable-auto-image-base|-Wl,-Bdynamic|-Wl,-O1) ;;
     -lgcc_eh) set -- "\$@" -lunwind ;;
     *) set -- "\$@" "\$arg" ;;
   esac
