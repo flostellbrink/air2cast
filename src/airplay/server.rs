@@ -70,6 +70,15 @@ impl Server {
         }
     }
 
+    /// Closes the connection of the sender that streams, for example when
+    /// another Cast app takes the device. The sender then shows the speaker
+    /// as stopped.
+    pub fn release_sender(&self) {
+        if let Some((_, sock)) = self.active.lock().unwrap().take() {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+    }
+
     /// Makes `conn` the sender that streams. The previous sender's
     /// connection is closed, so that sender shows the speaker as stopped.
     fn take_over(&self, conn: &Connection) {

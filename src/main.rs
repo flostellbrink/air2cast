@@ -185,6 +185,7 @@ fn main() -> ExitCode {
     };
     let server = Arc::new(Server::new(receiver, player.clone(), clock));
     let sender_events = server.events().clone();
+    let releaser = server.clone();
     std::thread::spawn(move || {
         for event in events {
             match event {
@@ -203,6 +204,7 @@ fn main() -> ExitCode {
                 Event::App(app) => {
                     if player.on_app(app.as_ref()) {
                         eprintln!("another Cast app took over: {app:?}");
+                        releaser.release_sender();
                     }
                 }
                 Event::Disconnected => {
