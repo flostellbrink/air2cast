@@ -2,8 +2,18 @@
 //! buffered AAC stream, sends the frames of an ADTS file and starts play.
 //!
 //! usage: aptest <host:port> <file.aac> <sample-rate> <seconds>
-//! Prints the Unix time of the play command. Frame 0 of the file is due at
-//! that moment.
+//! Prints the Unix time of each play command. The first frame of the play
+//! is due at that moment.
+//!
+//! Options in the environment:
+//! - PTP_LEAD_MS: run a PTP master and play this long after the command.
+//! - AHEAD_S: send this far ahead of play (default 2).
+//! - PAUSE_AT: pause this many seconds after play.
+//! - RESUME_AFTER_S: then resume like Music: flush, send again from the
+//!   pause position with new sequence numbers, and play.
+//! - RESUME_TS_JUMP: add this to the timestamps after the resume, like a
+//!   track switch in Music.
+//! - STOP_AFTER_S: tear down this many seconds after the last play.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -253,8 +263,7 @@ fn main() {
     let mut data = TcpStream::connect((host.as_str(), data_port as u16)).unwrap();
     data.set_nodelay(true).unwrap();
     let aead = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key).unwrap());
-    let packet = |seq: u32, frame: &[u8]| {
-        let ts = seq * 1024;
+    let packet = |seq: u32, ts: u32, frame: &[u8]| {
         let mut header = Vec::with_capacity(12);
         header.extend_from_slice(&(0x8000_0000 | seq).to_be_bytes());
         header.extend_from_slice(&ts.to_be_bytes());
@@ -283,62 +292,119 @@ fn main() {
     };
 
     let frame_duration = 1024.0 / f64::from(rate);
-    let ahead = 2.0;
-    let mut sent = 0usize;
-    while sent < frame_count && (sent as f64) * frame_duration < ahead {
-        data.write_all(&packet(sent as u32, &frames[sent])).unwrap();
-        sent += 1;
-    }
+    // How far ahead of real time to send. Music on macOS sends minutes ahead.
+    let ahead: f64 = std::env::var("AHEAD_S")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(2.0);
+    let env = |name: &str| std::env::var(name).ok().map(|s| s.parse::<f64>().unwrap());
+    let mut pause_after = env("PAUSE_AT");
+    let resume_after = env("RESUME_AFTER_S");
+    // Music starts a new RTP timeline when it switches tracks.
+    let ts_jump = env("RESUME_TS_JUMP").map_or(0, |j| j as u32);
+    let stop_after = env("STOP_AFTER_S").unwrap_or(secs + 1.0);
 
-    // With PTP_LEAD_MS, frame 0 is due that long after the play command, on
-    // the clock of our own PTP master.
-    let (play_unix, play, anchor) = match ptp_lead {
-        Some(lead) => {
-            let due = unix() + lead;
-            let ns = master_ns(due);
-            let secs = (ns / 1_000_000_000) as u64;
-            let frac = (((ns % 1_000_000_000) as u128) << 64) / 1_000_000_000;
-            let anchor = Value::from([
-                ("rate", Value::from(1u64)),
-                ("rtpTime", Value::from(0u64)),
-                ("networkTimeSecs", Value::from(secs)),
-                ("networkTimeFrac", Value::from(frac as u64)),
-                ("networkTimeTimelineID", Value::from(PTP_CLOCK_ID)),
-            ]);
-            (due, Instant::now() + Duration::from_secs_f64(lead), anchor)
+    // Frame `pos` of the file goes out with sequence number `seq` and
+    // timestamp `ts_base + pos * 1024`.
+    let mut seq = 0u32;
+    let mut ts_base = 0u32;
+    let mut pos = 0usize;
+    let mut buffered = 0usize;
+    let mut stream_start = 0usize;
+    loop {
+        while buffered < frame_count
+            && ((buffered - stream_start) as f64) * frame_duration < ahead
+        {
+            let ts = ts_base.wrapping_add(buffered as u32 * 1024);
+            data.write_all(&packet(seq, ts, &frames[buffered])).unwrap();
+            seq += 1;
+            buffered += 1;
         }
-        None => (
-            unix(),
-            Instant::now(),
-            Value::from([("rate", Value::from(1u64)), ("rtpTime", Value::from(0u64))]),
-        ),
-    };
-    ctl.plist("SETRATEANCHORTIME", "rtsp://air2cast/1", &anchor);
-    println!("play_unix {play_unix:.6}");
 
-    let pause_at = std::env::var("PAUSE_AT")
-        .ok()
-        .map(|s| play + Duration::from_secs_f64(s.parse().unwrap()));
-    while sent < frame_count {
-        let due = play + Duration::from_secs_f64((sent as f64) * frame_duration - ahead);
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
+        // With PTP_LEAD_MS, frame `pos` is due that long after the play
+        // command, on the clock of our own PTP master.
+        let rtp_time = u64::from(ts_base.wrapping_add(pos as u32 * 1024));
+        let (play_unix, play, anchor) = match ptp_lead {
+            Some(lead) => {
+                let due = unix() + lead;
+                let ns = master_ns(due);
+                let secs = (ns / 1_000_000_000) as u64;
+                let frac = (((ns % 1_000_000_000) as u128) << 64) / 1_000_000_000;
+                let anchor = Value::from([
+                    ("rate", Value::from(1u64)),
+                    ("rtpTime", Value::from(rtp_time)),
+                    ("networkTimeSecs", Value::from(secs)),
+                    ("networkTimeFrac", Value::from(frac as u64)),
+                    ("networkTimeTimelineID", Value::from(PTP_CLOCK_ID)),
+                ]);
+                (due, Instant::now() + Duration::from_secs_f64(lead), anchor)
+            }
+            None => (
+                unix(),
+                Instant::now(),
+                Value::from([
+                    ("rate", Value::from(1u64)),
+                    ("rtpTime", Value::from(rtp_time)),
+                ]),
+            ),
+        };
+        ctl.plist("SETRATEANCHORTIME", "rtsp://air2cast/1", &anchor);
+        println!("play_unix {play_unix:.6}");
+
+        let at =
+            |i: usize| play + Duration::from_secs_f64((i - pos) as f64 * frame_duration);
+        let pause_at = pause_after.map(|p| play + Duration::from_secs_f64(p));
+        let end = play + Duration::from_secs_f64(stop_after);
+        let mut paused = false;
+        while Instant::now() < end {
+            let next = if buffered < frame_count {
+                (at(buffered) - Duration::from_secs_f64(ahead)).min(end)
+            } else {
+                end
+            };
+            let next = pause_at.map_or(next, |p| next.min(p));
+            if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            if pause_at.is_some_and(|p| Instant::now() >= p) {
+                println!("pause_unix {:.6}", unix());
+                ctl.plist(
+                    "SETRATEANCHORTIME",
+                    "rtsp://air2cast/1",
+                    &Value::from([("rate", Value::from(0u64))]),
+                );
+                let played = play.elapsed().as_secs_f64() / frame_duration;
+                pos += played as usize;
+                paused = true;
+                break;
+            }
+            if buffered < frame_count && Instant::now() < end {
+                let ts = ts_base.wrapping_add(buffered as u32 * 1024);
+                data.write_all(&packet(seq, ts, &frames[buffered])).unwrap();
+                seq += 1;
+                buffered += 1;
+            }
         }
-        if pause_at.is_some_and(|p| Instant::now() >= p) {
-            println!("pause_unix {:.6}", unix());
-            ctl.plist(
-                "SETRATEANCHORTIME",
-                "rtsp://air2cast/1",
-                &Value::from([("rate", Value::from(0u64))]),
-            );
+        let Some(resume_after) = resume_after.filter(|_| paused) else {
             break;
-        }
-        data.write_all(&packet(sent as u32, &frames[sent])).unwrap();
-        sent += 1;
-    }
-    let end = play + Duration::from_secs_f64(secs + 1.0);
-    if let Some(wait) = end.checked_duration_since(Instant::now()) {
-        std::thread::sleep(wait);
+        };
+        std::thread::sleep(Duration::from_secs_f64(resume_after));
+        // Like Music: flush all that was sent, then send again from the
+        // pause position with new sequence numbers.
+        ctl.plist(
+            "FLUSHBUFFERED",
+            "rtsp://air2cast/1",
+            &Value::from([
+                ("flushUntilSeq", Value::from(u64::from(seq))),
+                (
+                    "flushUntilTS",
+                    Value::from(u64::from(ts_base.wrapping_add(buffered as u32 * 1024))),
+                ),
+            ]),
+        );
+        ts_base = ts_base.wrapping_add(ts_jump);
+        buffered = pos;
+        stream_start = pos;
+        pause_after = None;
     }
     ctl.plist("TEARDOWN", "rtsp://air2cast/1", &Value::Dict(Vec::new()));
     println!("done");
