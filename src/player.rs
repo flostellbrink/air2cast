@@ -20,9 +20,11 @@ use crate::cast::streaming::{
 
 const TARGET_DELAY_MS: u16 = 100;
 /// Time from the device's scheduled playout to sound at the output, for AAC
-/// on a Chromecast Audio. Measured with a PTP-timed test sender over 8
-/// sessions, after removing the encoder delay of the test file.
-const DEVICE_OUTPUT_DELAY: Duration = Duration::from_millis(148);
+/// on a Chromecast Audio, after removing the encoder delay of the test file.
+/// The device adds a random offset of 0 ms to about 25 ms to each session.
+/// This value puts the middle of that band on the sender's time, measured
+/// with a PTP-timed test sender over 34 sessions.
+const DEVICE_OUTPUT_DELAY: Duration = Duration::from_millis(135);
 /// Frames go out this long before the device needs them. With 30 ms, a
 /// late frame sometimes made the device add about 100 ms of delay.
 const SEND_MARGIN: Duration = Duration::from_millis(150);
