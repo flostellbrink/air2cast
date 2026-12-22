@@ -40,6 +40,9 @@ const UNMUTE_MARGIN: Duration = Duration::from_millis(50);
 /// A pause this long ends the Cast session. Senders such as Music never end
 /// a paused stream, and the session sends silence while it runs.
 const IDLE_STOP: Duration = Duration::from_secs(600);
+/// The most that the start of a new session may move the sender's timeline.
+/// A start after an idle stop needs up to about 1 s.
+const MAX_START_SHIFT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Format {
@@ -521,8 +524,13 @@ impl Player {
                     // The first frame of a new session, for example after
                     // an idle stop, is often late. Audio then starts as soon
                     // as the device can play it, so its start is not lost.
+                    // Frames that are later than that, for example queued
+                    // while the device was away, are dropped to stay in sync.
                     let earliest = now + Session::total_delay();
-                    if filled_until.is_none() && play_at < earliest {
+                    if filled_until.is_none()
+                        && play_at < earliest
+                        && earliest - play_at <= MAX_START_SHIFT
+                    {
                         eprintln!("start delayed by {:?}", earliest - play_at);
                         anchor.at += earliest - play_at;
                         state.anchor = Some(anchor);
