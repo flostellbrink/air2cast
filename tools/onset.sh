@@ -20,9 +20,11 @@ play=$("$bin/aptest" "${AIR2CAST:-127.0.0.1:7000}" "$1" "$2" "$3" \
 wait $rec_pid
 rec=$(awk '/first_sample_unix/{print $2}' "$tmp/rec.txt")
 eff=$(awk '/effective_rate/{print $2}' "$tmp/rec.txt")
-"$bin/levels" 48000 "${FREQ:-1000}" 5 < "$tmp/rec.raw" | awk -v rec="$rec" -v eff="$eff" -v p="$play" '
+stop=$(awk -v s="${STOP_AFTER_S:-$3}" 'BEGIN { print s - 0.3 }')
+"$bin/levels" 48000 "${FREQ:-1000}" 5 < "$tmp/rec.raw" \
+  | awk -v rec="$rec" -v eff="$eff" -v p="$play" -v stop="$stop" '
   BEGIN { peak = -1000 }
-  { d = rec + $1 * 48000 / eff - p; if (d < -0.5) next; n++; t[n] = d; v[n] = $2; if ($2 > peak) peak = $2 }
+  { d = rec + $1 * 48000 / eff - p; if (d < -0.5 || d > stop) next; n++; t[n] = d; v[n] = $2; if ($2 > peak) peak = $2 }
   END {
     if (n == 0) { print "no samples after play"; exit }
     for (i = 1; i <= n; i++) if (v[i] > peak - 10) { on = t[i]; first = i; break }
