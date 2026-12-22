@@ -61,7 +61,8 @@ air2cast must receive:
 
 ## How it works
 
-- The sender streams buffered AAC. air2cast decrypts each frame and sends it unchanged to the Chromecast over Cast Streaming (the protocol that Chrome uses to cast a tab). There is no decode and no encode.
+- Music and most apps stream buffered AAC. air2cast decrypts each frame and sends it unchanged to the Chromecast over Cast Streaming (the protocol that Chrome uses to cast a tab). There is no decode and no encode.
+- Mac system audio streams realtime ALAC. air2cast decodes it, resamples it to 48 kHz and sends it as Opus, because the Chromecast plays only AAC and Opus.
 - Each frame plays at the time that the sender sets.
 - Volume changes go both ways: from the sender to the Chromecast, and from the Chromecast (for example the Google Home app) back to the sender.
 - On pause, air2cast mutes the audio that the Chromecast has already received. After 10 minutes of pause it ends the Cast session, so other apps can use the Chromecast.
@@ -69,6 +70,5 @@ air2cast must receive:
 
 ## Limits
 
-- Realtime (ALAC) streams do not play yet. The ALAC to Opus transcode exists, but the receiver does not use it yet.
 - Sync with other AirPlay speakers: the Chromecast Audio adds a random offset of up to about 25 ms to each session, and its clock drifts about 6 ppm (23 ms per hour). air2cast passes AAC through unchanged, so it cannot correct either. See [docs/goals.md](docs/goals.md).
 - Not tested with an iPhone yet. The Music app on macOS works.
