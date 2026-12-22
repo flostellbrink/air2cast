@@ -1,5 +1,6 @@
-//! air2cast: an AirPlay 2 receiver that plays to a Chromecast Audio.
+//! air2cast: AirPlay 2 speakers that play to Cast devices.
 
+use std::collections::HashSet;
 use std::net::{SocketAddr, TcpListener};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -9,18 +10,19 @@ use air2cast::airplay::ptp::Clock;
 use air2cast::airplay::receiver::{DEFAULT_FEATURES, Receiver};
 use air2cast::airplay::server::{Server, airplay_db};
 use air2cast::cast::device::{Device, Event};
-use air2cast::mdns::{self, Instance, Responder, Service};
+use air2cast::cast::streaming::AUDIO_MIRRORING_APP_ID;
+use air2cast::mdns::{self, Browser, Instance, Responder, Service};
 use air2cast::player::Player;
 use air2cast::shutdown;
 
 const USAGE: &str = "\
-usage: air2cast [--cast <name or id>] [--name <AirPlay name>] [--port <port>] [--no-ptp]
+usage: air2cast [--cast <name or id> [--name <AirPlay name>] [--port <port>]] [--no-ptp]
 
-Finds a Chromecast Audio on the network and offers it as an AirPlay speaker.
---cast    picks a Cast device by friendly name or ID (default: the first
-          Chromecast Audio found)
---name    the AirPlay speaker name (default: the Cast friendly name)
---port    the RTSP port (default: 7000, or any free port if it is in use)
+Offers each Cast device on the network that can play audio (Chromecast
+Audio, Google Home, Nest speakers) as an AirPlay speaker with its name.
+--cast    offers only this Cast device, by friendly name or ID
+--name    the AirPlay speaker name for --cast (default: the Cast name)
+--port    the RTSP port for --cast (default: 7000, or any free port)
 --no-ptp  leaves UDP 319 and 320 free, for a sender on the same machine";
 
 struct Options {
@@ -52,23 +54,22 @@ fn parse_args() -> Result<Options, String> {
             other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
         }
     }
+    if options.cast.is_none() && (options.name.is_some() || options.port.is_some()) {
+        return Err(format!("--name and --port need --cast\n\n{USAGE}"));
+    }
     Ok(options)
 }
 
-fn matches(instance: &Instance, wanted: Option<&str>) -> bool {
-    let txt = |key| instance.txt.get_str(key).unwrap_or("");
-    match wanted {
-        Some(w) => txt("fn") == w || txt("id") == w || instance.name == w,
-        None => txt("md") == "Chromecast Audio",
-    }
-}
-
-fn find_cast_device(wanted: Option<&str>) -> Instance {
+fn find_cast_device(wanted: &str) -> Instance {
+    let matches = |i: &Instance| {
+        let txt = |key| i.txt.get_str(key).unwrap_or("");
+        txt("fn") == wanted || txt("id") == wanted || i.name == wanted
+    };
     let mut timeout = Duration::from_secs(5);
     loop {
-        match mdns::find("_googlecast._tcp", timeout, |i| matches(i, wanted)) {
+        match mdns::find("_googlecast._tcp", timeout, matches) {
             Ok(Some(instance)) => return instance,
-            Ok(None) => eprintln!("no matching Cast device found yet"),
+            Ok(None) => eprintln!("no Cast device {wanted} found yet"),
             Err(e) => eprintln!("Cast discovery failed: {e}"),
         }
         timeout = (timeout * 2).min(Duration::from_secs(60));
@@ -90,23 +91,28 @@ fn bind(port: Option<u16>) -> std::io::Result<TcpListener> {
     }
 }
 
-fn main() -> ExitCode {
-    shutdown::block_signals();
-    let options = match parse_args() {
-        Ok(o) => o,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(2);
-        }
-    };
+/// What the shutdown must stop: each bridge's player, and its mDNS
+/// responder, which sends goodbyes when it is dropped.
+type Bridges = Arc<Mutex<Vec<(Player, Responder)>>>;
 
-    let cast = find_cast_device(options.cast.as_deref());
+/// How a bridge starts.
+struct Plan {
+    name: Option<String>,
+    port: Option<u16>,
+    /// Skip a device without the audio-only mirroring app.
+    check_app: bool,
+}
+
+/// Makes `cast` an AirPlay speaker. Returns once the speaker is advertised;
+/// it then runs on its own threads.
+fn start_bridge(
+    cast: &Instance,
+    plan: Plan,
+    clock: Option<Clock>,
+    bridges: &Bridges,
+) -> Result<(), String> {
     let cast_name = cast.txt.get_str("fn").unwrap_or(&cast.name).to_owned();
     let cast_id = cast.txt.get_str("id").unwrap_or(&cast.name).to_owned();
-    eprintln!(
-        "using Cast device {cast_name} at {}:{}",
-        cast.addr, cast.port
-    );
 
     // Attempts alternate between the last known address, which is fast and
     // almost always right, and mDNS, which finds a new address.
@@ -126,29 +132,38 @@ fn main() -> ExitCode {
         known.0 = found;
         Some(found)
     };
-    let (device, events) = match Device::connect(resolve) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("cannot connect to {cast_name}: {e}");
-            return ExitCode::FAILURE;
+    let (device, events) = Device::connect(resolve)
+        .map_err(|e| format!("cannot connect to {cast_name}: {e}"))?;
+    if plan.check_app {
+        let mut available = None;
+        for _ in 0..10 {
+            match device.app_available(AUDIO_MIRRORING_APP_ID) {
+                Ok(a) => {
+                    available = Some(a);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
+            }
         }
-    };
+        if available != Some(true) {
+            device.shut_down();
+            return Err(match available {
+                Some(_) => format!("{cast_name} cannot play Cast audio, skipped"),
+                None => format!("{cast_name} does not answer, skipped"),
+            });
+        }
+    }
     let player = Player::new(device);
 
-    let name = options.name.unwrap_or(cast_name);
+    let name = plan.name.unwrap_or(cast_name);
     let features = std::env::var("AIR2CAST_FEATURES")
         .ok()
         .and_then(|f| u64::from_str_radix(f.trim_start_matches("0x"), 16).ok())
         .unwrap_or(DEFAULT_FEATURES);
     let seed = format!("{cast_id}/{name}");
     let receiver = Arc::new(Receiver::new(&name, seed.as_bytes(), features));
-    let listener = match bind(options.port) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("cannot listen for AirPlay: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let listener =
+        bind(plan.port).map_err(|e| format!("{name}: cannot listen for AirPlay: {e}"))?;
     let port = listener.local_addr().map_or(0, |a| a.port());
     let host = format!("air2cast-{}", &receiver.device_id.replace(':', "")[6..]);
     let services = vec![
@@ -165,20 +180,79 @@ fn main() -> ExitCode {
             txt: receiver.raop_txt(),
         },
     ];
-    let responder = match Responder::start(&host, services) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("cannot advertise on mDNS: {e}");
-            return ExitCode::FAILURE;
+    let responder = Responder::start(&host, services)
+        .map_err(|e| format!("{name}: cannot advertise on mDNS: {e}"))?;
+    bridges.lock().unwrap().push((player.clone(), responder));
+    eprintln!(
+        "AirPlay speaker {name} on port {port}, for Cast device at {}:{}",
+        cast.addr, cast.port
+    );
+
+    let server = Arc::new(Server::new(receiver, player.clone(), clock));
+    let sender_events = server.events().clone();
+    let releaser = server.clone();
+    let label = name.clone();
+    std::thread::spawn(move || {
+        for event in events {
+            match event {
+                Event::Volume {
+                    volume,
+                    ours: false,
+                } => {
+                    eprintln!(
+                        "{label}: device volume changed to {:.1} dB",
+                        airplay_db(volume.level, volume.muted)
+                    );
+                    if !volume.muted {
+                        sender_events.set_volume(volume.level);
+                    }
+                }
+                Event::App(app) => {
+                    if player.on_app(app.as_ref()) {
+                        eprintln!("{label}: another Cast app took over: {app:?}");
+                        releaser.release_sender();
+                    }
+                }
+                Event::Disconnected => {
+                    eprintln!("{:.3} {label}: Cast connection lost", unix_now());
+                    player.on_disconnected();
+                }
+                Event::Connected => {
+                    eprintln!("{:.3} {label}: Cast connection restored", unix_now());
+                    player.on_connected();
+                }
+                Event::Volume { .. } => {}
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        if let Err(e) = server.serve(listener) {
+            eprintln!("{name}: AirPlay server stopped: {e}");
+        }
+    });
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    shutdown::block_signals();
+    let options = match parse_args() {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
         }
     };
-    eprintln!("AirPlay speaker {name} on port {port}");
-    let stopping = player.clone();
+
+    let bridges: Bridges = Arc::new(Mutex::new(Vec::new()));
+    let stopping = Arc::clone(&bridges);
     std::thread::spawn(move || {
         shutdown::wait();
         eprintln!("stopping");
-        stopping.stop();
-        drop(responder);
+        let bridges = std::mem::take(&mut *stopping.lock().unwrap());
+        for (player, _) in &bridges {
+            player.stop();
+        }
+        drop(bridges);
         std::process::exit(0);
     });
 
@@ -196,46 +270,50 @@ fn main() -> ExitCode {
             }
         }
     };
-    let server = Arc::new(Server::new(receiver, player.clone(), clock));
-    let sender_events = server.events().clone();
-    let releaser = server.clone();
-    std::thread::spawn(move || {
-        for event in events {
-            match event {
-                Event::Volume {
-                    volume,
-                    ours: false,
-                } => {
-                    eprintln!(
-                        "device volume changed to {:.1} dB",
-                        airplay_db(volume.level, volume.muted)
-                    );
-                    if !volume.muted {
-                        sender_events.set_volume(volume.level);
-                    }
-                }
-                Event::App(app) => {
-                    if player.on_app(app.as_ref()) {
-                        eprintln!("another Cast app took over: {app:?}");
-                        releaser.release_sender();
-                    }
-                }
-                Event::Disconnected => {
-                    eprintln!("{:.3} Cast connection lost, reconnecting", unix_now());
-                    player.on_disconnected();
-                }
-                Event::Connected => {
-                    eprintln!("{:.3} Cast connection restored", unix_now());
-                    player.on_connected();
-                }
-                Event::Volume { .. } => {}
-            }
-        }
-    });
 
-    if let Err(e) = server.serve(listener) {
-        eprintln!("AirPlay server stopped: {e}");
-        return ExitCode::FAILURE;
+    if let Some(wanted) = options.cast {
+        let cast = find_cast_device(&wanted);
+        let plan = Plan {
+            name: options.name,
+            port: options.port,
+            check_app: false,
+        };
+        if let Err(e) = start_bridge(&cast, plan, clock, &bridges) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+        loop {
+            std::thread::park();
+        }
+    }
+
+    let browser = match Browser::start("_googlecast._tcp") {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Cast discovery failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut seen = HashSet::new();
+    for event in browser.events() {
+        let (mdns::Event::Added(cast) | mdns::Event::Updated(cast)) = event else {
+            continue;
+        };
+        let id = cast.txt.get_str("id").unwrap_or(&cast.name).to_owned();
+        if !seen.insert(id) {
+            continue;
+        }
+        let (clock, bridges) = (clock.clone(), Arc::clone(&bridges));
+        std::thread::spawn(move || {
+            let plan = Plan {
+                name: None,
+                port: None,
+                check_app: true,
+            };
+            if let Err(e) = start_bridge(&cast, plan, clock, &bridges) {
+                eprintln!("{e}");
+            }
+        });
     }
     ExitCode::SUCCESS
 }

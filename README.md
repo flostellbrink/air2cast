@@ -1,6 +1,6 @@
 # air2cast
 
-An AirPlay 2 receiver that plays to a Chromecast Audio. One executable, no runtime dependencies: it has its own mDNS responder, AirPlay pairing and PTP follower.
+AirPlay 2 speakers for the Cast devices on your network. With no configuration, air2cast offers each Cast device that can play audio (Chromecast Audio, Google Home and Nest speakers) as an AirPlay speaker with the same name. It adds devices that appear later by itself. One executable, no runtime dependencies: it has its own mDNS responder, AirPlay pairing and PTP follower.
 
 Goals and measurements: [docs/goals.md](docs/goals.md).
 
@@ -23,13 +23,13 @@ The binaries are in `target/dist`. The Linux binaries are fully static. The ARMv
 ## Run
 
 ```
-air2cast [--cast <name or id>] [--name <AirPlay name>] [--port <port>] [--no-ptp]
+air2cast [--cast <name or id> [--name <AirPlay name>] [--port <port>]] [--no-ptp]
 ```
 
-- With no arguments, air2cast uses the first Chromecast Audio on the network and its name.
-- `--cast` selects a Cast device by its friendly name or ID.
-- `--name` sets the AirPlay speaker name.
-- `--port` sets the RTSP port. The default is 7000, or a free port when 7000 is in use.
+- With no arguments, air2cast offers every Cast device that has the audio-only Cast Streaming app. TVs and Android TV boxes do not have it and are skipped.
+- `--cast` offers only one Cast device, by its friendly name or ID.
+- `--name` sets the AirPlay speaker name for `--cast`.
+- `--port` sets the RTSP port for `--cast`. The default is 7000, or a free port when 7000 is in use.
 - `--no-ptp` does not open the PTP ports. Use it when the sender runs on the same computer, because the sender uses these ports.
 - `AIR2CAST_DEBUG=1` logs every RTSP request. `AIR2CAST_TRACE=1` also logs every frame sent.
 

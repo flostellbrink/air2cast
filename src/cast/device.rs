@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -71,6 +72,8 @@ pub struct Device {
     conn: Arc<Mutex<Option<Connection>>>,
     state: Arc<(Mutex<State>, Condvar)>,
     next_id: Arc<Mutex<u64>>,
+    /// Set by [`Device::shut_down`]: the supervisor does not reconnect.
+    stopped: Arc<AtomicBool>,
 }
 
 fn unix_now() -> f64 {
@@ -126,6 +129,7 @@ impl Device {
             conn: Arc::new(Mutex::new(conn)),
             state: Arc::new((Mutex::new(state), Condvar::new())),
             next_id: Arc::new(Mutex::new(first_request_id())),
+            stopped: Arc::new(AtomicBool::new(false)),
         };
         let (events_tx, events) = mpsc::channel();
         let supervisor = device.clone();
@@ -157,6 +161,9 @@ impl Device {
                 }
             }
             self.mark_disconnected(events);
+            if self.stopped.load(Ordering::Relaxed) {
+                return;
+            }
             let mut delay = RECONNECT_FIRST;
             // A refused or reset connection means that the device is at this
             // address and its Cast service is still starting, as during the
@@ -167,6 +174,9 @@ impl Device {
             // change, so fast retries stop after a while.
             let mut fast_retries = 0;
             while messages.is_none() {
+                if self.stopped.load(Ordering::Relaxed) {
+                    return;
+                }
                 std::thread::sleep(if starting.is_some() {
                     SERVICE_RETRY
                 } else {
@@ -375,6 +385,16 @@ impl Device {
         Self::wait(self.send_tracked(RECEIVER, namespace, payload, "requestId")?)
     }
 
+    /// True when the device can run `app_id`. TVs and the SHIELD, for
+    /// example, have no audio-only mirroring app.
+    pub fn app_available(&self, app_id: &str) -> io::Result<bool> {
+        let reply = self.request(
+            NS_RECEIVER,
+            json!({"type": "GET_APP_AVAILABILITY", "appId": [app_id]}),
+        )?;
+        Ok(reply["availability"][app_id] == "APP_AVAILABLE")
+    }
+
     pub fn volume(&self) -> Option<Volume> {
         self.state.0.lock().unwrap().volume
     }
@@ -480,5 +500,11 @@ impl Device {
         if let Some(conn) = self.conn.lock().unwrap().as_ref() {
             conn.close();
         }
+    }
+
+    /// Closes the connection for good: the device does not reconnect.
+    pub fn shut_down(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.close();
     }
 }
