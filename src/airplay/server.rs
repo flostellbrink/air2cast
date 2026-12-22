@@ -2,8 +2,9 @@
 //! and pause anchors, flush, and volume.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::sync::Arc;
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::audio::{BufferedFramer, Decryptor, Encoding};
@@ -33,6 +34,9 @@ pub struct Server {
     player: Player,
     events: Events,
     clock: Option<Clock>,
+    next_connection: AtomicU64,
+    /// The connection of the sender that streams, by connection number.
+    active: Mutex<Option<(u64, TcpStream)>>,
 }
 
 /// AirPlay volume (-30 dB to 0 dB, -144 for mute) to Cast volume.
@@ -61,7 +65,22 @@ impl Server {
             player,
             events: Events::new(),
             clock,
+            next_connection: AtomicU64::new(0),
+            active: Mutex::new(None),
         }
+    }
+
+    /// Makes `conn` the sender that streams. The previous sender's
+    /// connection is closed, so that sender shows the speaker as stopped.
+    fn take_over(&self, conn: &Connection) {
+        let mut active = self.active.lock().unwrap();
+        if let Some((id, sock)) = active.take()
+            && id != conn.id
+        {
+            log::info(&format!("{} replaces the previous sender", conn.peer));
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+        *active = conn.sock.try_clone().ok().map(|s| (conn.id, s));
     }
 
     /// The event channel to the active sender.
@@ -88,9 +107,22 @@ impl Server {
     fn connection(&self, mut sock: TcpStream) -> io::Result<()> {
         sock.set_nodelay(true)?;
         let peer = sock.peer_addr()?;
-        let local_ip = sock.local_addr()?.ip().to_string();
         log::info(&format!("connection from {peer}"));
+        let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
+        let result = self.serve_connection(&mut sock, id);
+        let mut active = self.active.lock().unwrap();
+        if active.as_ref().is_some_and(|(a, _)| *a == id) {
+            *active = None;
+        }
+        result
+    }
+
+    fn serve_connection(&self, sock: &mut TcpStream, id: u64) -> io::Result<()> {
+        let peer = sock.peer_addr()?;
+        let local_ip = sock.local_addr()?.ip().to_string();
         let mut conn = Connection {
+            id,
+            sock: sock.try_clone()?,
             setup: PairSetup::new(PAIRING_PIN),
             verify: PairVerify::new(),
             controllers: Controllers::new(),
@@ -338,6 +370,7 @@ impl Server {
                 ),
             ]));
         };
+        self.take_over(conn);
         let mut replies = Vec::new();
         for stream in streams {
             let kind = stream.get("type").and_then(Value::as_u64).unwrap_or(0);
@@ -462,6 +495,8 @@ impl Server {
 }
 
 struct Connection {
+    id: u64,
+    sock: TcpStream,
     setup: PairSetup,
     verify: PairVerify,
     controllers: Controllers,
