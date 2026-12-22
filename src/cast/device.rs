@@ -92,12 +92,27 @@ impl Device {
     where
         F: Fn() -> Option<SocketAddr> + Send + 'static,
     {
-        let addr = resolve()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "device not found"))?;
-        let (conn, messages) = Connection::connect(addr, Duration::from_secs(3))?;
+        let first = match resolve() {
+            Some(addr) => Connection::connect(addr, Duration::from_secs(3)),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "device not found")),
+        };
+        // Without a first connection the device starts disconnected, and
+        // the supervisor connects when the device is available.
+        let (conn, messages) = match first {
+            Ok((conn, messages)) => (Some(conn), Some(messages)),
+            Err(e) => {
+                eprintln!("cannot connect to the Cast device yet: {e}");
+                (None, None)
+            }
+        };
+        let state = State {
+            closed: conn.is_none(),
+            ..State::default()
+        };
+        let connected = conn.is_some();
         let device = Self {
-            conn: Arc::new(Mutex::new(Some(conn))),
-            state: Arc::new((Mutex::new(State::default()), Condvar::new())),
+            conn: Arc::new(Mutex::new(conn)),
+            state: Arc::new((Mutex::new(state), Condvar::new())),
             next_id: Arc::new(Mutex::new(first_request_id())),
         };
         let (events_tx, events) = mpsc::channel();
@@ -105,20 +120,22 @@ impl Device {
         std::thread::Builder::new()
             .name("cast-device".into())
             .spawn(move || supervisor.supervise(messages, &events_tx, resolve))?;
-        device.send_raw(RECEIVER, NS_CONNECTION, r#"{"type":"CONNECT"}"#)?;
-        device.request(NS_RECEIVER, json!({"type": "GET_STATUS"}))?;
+        if connected {
+            device.send_raw(RECEIVER, NS_CONNECTION, r#"{"type":"CONNECT"}"#)?;
+            device.request(NS_RECEIVER, json!({"type": "GET_STATUS"}))?;
+        }
         Ok((device, events))
     }
 
     fn supervise<F>(
         &self,
-        first: mpsc::Receiver<super::channel::Message>,
+        first: Option<mpsc::Receiver<super::channel::Message>>,
         events: &mpsc::Sender<Event>,
         resolve: F,
     ) where
         F: Fn() -> Option<SocketAddr>,
     {
-        let mut messages = Some(first);
+        let mut messages = first;
         loop {
             if let Some(messages) = messages.take() {
                 for msg in messages {
