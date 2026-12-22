@@ -12,17 +12,44 @@ cargo build --release
 
 The binary is `target/release/air2cast`.
 
+To build all release targets on a Mac (Raspberry Pi ARMv6, ARMv7 and AArch64, Linux x86_64, macOS, Windows x86_64 and ARM64):
+
+```
+bash tools/build-all.sh
+```
+
+The binaries are in `target/dist`. The Linux binaries are fully static. The ARMv6 binary runs on every Raspberry Pi.
+
 ## Run
 
 ```
-air2cast [--cast <name or id>] [--name <AirPlay name>] [--port <port>]
+air2cast [--cast <name or id>] [--name <AirPlay name>] [--port <port>] [--no-ptp]
 ```
 
 - With no arguments, air2cast uses the first Chromecast Audio on the network and its name.
 - `--cast` selects a Cast device by its friendly name or ID.
 - `--name` sets the AirPlay speaker name.
 - `--port` sets the RTSP port. The default is 7000, or a free port when 7000 is in use.
-- `AIR2CAST_DEBUG=1` logs every RTSP request.
+- `--no-ptp` does not open the PTP ports. Use it when the sender runs on the same computer, because the sender uses these ports.
+- `AIR2CAST_DEBUG=1` logs every RTSP request. `AIR2CAST_TRACE=1` also logs every frame sent.
+
+## Install on Linux
+
+PTP uses UDP ports 319 and 320. Below port 1024, Linux needs the `CAP_NET_BIND_SERVICE` capability. This is the only capability that air2cast needs. Without it, playback starts a fixed time after the play command instead of at the sender's time, so it is not in sync with other speakers.
+
+As a systemd service:
+
+```
+sudo install -m 755 air2cast-arm-unknown-linux-musleabihf /usr/local/bin/air2cast
+sudo install -m 644 tools/air2cast.service /etc/systemd/system/
+sudo systemctl enable --now air2cast
+```
+
+To run it by hand as a normal user instead:
+
+```
+sudo setcap cap_net_bind_service=+ep /usr/local/bin/air2cast
+```
 
 ## Network
 
@@ -30,15 +57,17 @@ air2cast must receive:
 
 - TCP on the RTSP port, and on the ports that it opens for each AirPlay session.
 - UDP 5353 (mDNS).
-- UDP 319 and 320 (PTP). On Linux, ports below 1024 need the `CAP_NET_BIND_SERVICE` capability. Without these ports, playback starts a fixed time after the play command instead of at the sender's time.
+- UDP 319 and 320 (PTP).
 
 ## How it works
 
 - The sender streams buffered AAC. air2cast decrypts each frame and sends it unchanged to the Chromecast over Cast Streaming (the protocol that Chrome uses to cast a tab). There is no decode and no encode.
 - Each frame plays at the time that the sender sets.
 - Volume changes go both ways: from the sender to the Chromecast, and from the Chromecast (for example the Google Home app) back to the sender.
+- On pause, air2cast mutes the audio that the Chromecast has already received. After 10 minutes of pause it ends the Cast session, so other apps can use the Chromecast.
+- When the Chromecast is not available, air2cast keeps running and connects when it is available again.
 
 ## Limits
 
 - Realtime (ALAC) streams do not play yet.
-- Not tested with an iPhone or a Mac sender yet.
+- Not tested with an iPhone yet. The Music app on macOS works.
