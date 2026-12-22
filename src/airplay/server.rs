@@ -14,7 +14,7 @@ use super::pairing::{
 };
 use super::ptp::{self, Clock};
 use super::receiver::{Receiver, SOURCE_VERSION};
-use crate::player::{Anchor, Format, Player};
+use crate::player::{Anchor, Flush, Format, Player};
 use crate::plist::{self, Value};
 use crate::rtsp::{self, Request, Response};
 
@@ -206,8 +206,13 @@ impl Server {
             ("FLUSHBUFFERED", _) => {
                 let body =
                     plist::from_bytes(&req.body).unwrap_or(Value::Dict(Vec::new()));
-                let until = body.get("flushUntilTS").and_then(Value::as_u64);
-                self.player.flush(until.map(|ts| ts as u32));
+                log::debug(&format!("flush {body:?}"));
+                let seq = |key| body.get(key).and_then(Value::as_u64).map(|s| s as u32);
+                let flush = seq("flushUntilSeq").map(|until| Flush {
+                    from: seq("flushFromSeq"),
+                    until,
+                });
+                self.player.flush(flush);
                 ok()
             }
             ("SET_PARAMETER", _) => {
@@ -369,7 +374,8 @@ impl Server {
                     self.player.start(Format {
                         sample_rate: rate as u32,
                     })?;
-                    self.buffered_stream(key)?
+                    let stream = self.player.new_stream();
+                    self.buffered_stream(key, stream)?
                 }
                 _ => {
                     log::info(&format!(
@@ -392,7 +398,7 @@ impl Server {
     }
 
     /// Listens for the buffered audio connection and queues its frames.
-    fn buffered_stream(&self, key: [u8; 32]) -> io::Result<u16> {
+    fn buffered_stream(&self, key: [u8; 32], stream: u64) -> io::Result<u16> {
         let listener = TcpListener::bind(("0.0.0.0", 0))?;
         let port = listener.local_addr()?.port();
         let player = self.player.clone();
@@ -406,6 +412,8 @@ impl Server {
                 let mut framer = BufferedFramer::default();
                 let mut chunk = vec![0u8; 65536];
                 let mut encoding = None;
+                let mut dump = std::env::var_os("AIR2CAST_DUMP_AAC")
+                    .and_then(|path| std::fs::File::create(path).ok());
                 while let Ok(n) = sock.read(&mut chunk) {
                     if n == 0 {
                         break;
@@ -428,7 +436,21 @@ impl Server {
                         }
                         match this {
                             Encoding::Aac44100Stereo | Encoding::Aac48000Stereo => {
-                                player.push(packet.timestamp, packet.payload);
+                                if let Some(dump) = dump.as_mut() {
+                                    dump_adts(dump, this, &packet.payload);
+                                    log::debug(&format!(
+                                        "frame seq {} ts {} {} bytes",
+                                        packet.seq,
+                                        packet.timestamp,
+                                        packet.payload.len()
+                                    ));
+                                }
+                                player.push(
+                                    stream,
+                                    packet.seq,
+                                    packet.timestamp,
+                                    packet.payload,
+                                );
                             }
                             _ => {}
                         }
@@ -480,6 +502,27 @@ impl Connection {
     }
 }
 
+/// Writes one AAC-LC frame with an ADTS header, for offline checks.
+fn dump_adts(out: &mut std::fs::File, encoding: Encoding, frame: &[u8]) {
+    let rate_index: u8 = if encoding.sample_rate() == Some(48000) {
+        3
+    } else {
+        4
+    };
+    let len = frame.len() + 7;
+    let header = [
+        0xff,
+        0xf1,
+        (1 << 6) | (rate_index << 2),
+        (2 << 6) | ((len >> 11) as u8 & 3),
+        (len >> 3) as u8,
+        ((len as u8 & 7) << 5) | 0x1f,
+        0xfc,
+    ];
+    let _ = out.write_all(&header);
+    let _ = out.write_all(frame);
+}
+
 fn drain(mut sock: TcpStream) {
     let mut buf = [0u8; 4096];
     while matches!(sock.read(&mut buf), Ok(n) if n > 0) {}
@@ -491,13 +534,22 @@ fn drain_udp(sock: UdpSocket) {
 }
 
 mod log {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn stamp() -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        format!("{}.{:03}", now.as_secs(), now.subsec_millis())
+    }
+
     pub fn info(msg: &str) {
-        eprintln!("{msg}");
+        eprintln!("{} {msg}", stamp());
     }
 
     pub fn debug(msg: &str) {
         if std::env::var_os("AIR2CAST_DEBUG").is_some() {
-            eprintln!("{msg}");
+            eprintln!("{} {msg}", stamp());
         }
     }
 }

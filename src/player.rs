@@ -37,6 +37,9 @@ const FRAME_SAMPLES: u32 = 1024;
 const MUTE_DELAY: Duration = Duration::from_millis(80);
 /// The mute ends this long after the last sent frame has played.
 const UNMUTE_MARGIN: Duration = Duration::from_millis(50);
+/// A pause this long ends the Cast session. Senders such as Music never end
+/// a paused stream, and the session sends silence while it runs.
+const IDLE_STOP: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Format {
@@ -50,6 +53,23 @@ pub struct Anchor {
     pub at: Instant,
 }
 
+impl Anchor {
+    fn play_at(&self, rtp: u32, sample_rate: u32) -> Instant {
+        let offset = rtp.wrapping_sub(self.rtp) as i32;
+        let secs = |samples: i32| {
+            Duration::from_secs_f64(f64::from(samples) / f64::from(sample_rate))
+        };
+        if offset >= 0 {
+            self.at + secs(offset)
+        } else {
+            self.at - secs(-offset)
+        }
+    }
+}
+
+/// One AAC-LC frame of stereo silence, at any sample rate.
+const SILENT_FRAME: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
+
 struct Session {
     app: App,
     sock: UdpSocket,
@@ -58,11 +78,31 @@ struct Session {
     epoch: Instant,
     started: Instant,
     next_sr: Instant,
+    /// When the last frame sent, audio or silence, ends playing. After a
+    /// gap in its timeline, the Chromecast plays every frame with a short
+    /// dip, so silence fills each gap after the first audio frame.
+    filled_until: Option<Instant>,
+    /// True when the last frame sent was silence.
+    silent: bool,
 }
 
 impl Session {
     fn total_delay() -> Duration {
         Duration::from_millis(u64::from(TARGET_DELAY_MS)) + DEVICE_OUTPUT_DELAY
+    }
+
+    fn frame_duration(&self) -> Duration {
+        Duration::from_secs_f64(
+            f64::from(FRAME_SAMPLES) / f64::from(self.format.sample_rate),
+        )
+    }
+
+    fn send_frame(&mut self, play_at: Instant, frame: &[u8], silent: bool) {
+        for packet in self.sender.frame(self.rtp_at(play_at), frame) {
+            let _ = self.sock.send(&packet);
+        }
+        self.filled_until = Some(play_at + self.frame_duration());
+        self.silent = silent;
     }
 
     fn rtp_at(&self, at: Instant) -> u32 {
@@ -83,6 +123,11 @@ impl Session {
     }
 }
 
+fn trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("AIR2CAST_TRACE").is_some())
+}
+
 fn ntp_now() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -90,6 +135,35 @@ fn ntp_now() -> u64 {
     let secs = now.as_secs() + NTP_UNIX_OFFSET;
     let frac = (u64::from(now.subsec_nanos()) << 32) / 1_000_000_000;
     secs << 32 | frac
+}
+
+struct Frame {
+    seq: u32,
+    rtp: u32,
+    data: Vec<u8>,
+}
+
+const SEQ_MASK: u32 = 0x7f_ffff;
+
+/// A flush of buffered audio by 23-bit sequence number: all frames before
+/// `until`, or with `from`, the frames from `from` up to `until`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flush {
+    pub from: Option<u32>,
+    pub until: u32,
+}
+
+impl Flush {
+    /// True when `a` comes before `b` in 23-bit sequence space.
+    fn before(a: u32, b: u32) -> bool {
+        let distance = b.wrapping_sub(a) & SEQ_MASK;
+        distance != 0 && distance <= SEQ_MASK / 2
+    }
+
+    fn covers(&self, seq: u32) -> bool {
+        Self::before(seq, self.until)
+            && self.from.is_none_or(|from| !Self::before(seq, from))
+    }
 }
 
 #[derive(Default)]
@@ -101,8 +175,13 @@ struct State {
     heard_until: Option<Instant>,
     /// When to undo our own mute.
     unmute_at: Option<Instant>,
-    queue: VecDeque<(u32, Vec<u8>)>,
+    /// The number of the newest stream; see [`Player::new_stream`].
+    stream: u64,
+    queue: VecDeque<Frame>,
+    /// The last flush. Frames that it covers can still arrive after it.
+    rejected: Option<Flush>,
     anchor: Option<Anchor>,
+    paused_since: Option<Instant>,
     shutdown: bool,
 }
 
@@ -164,6 +243,8 @@ impl Player {
             epoch: now,
             started: now,
             next_sr: now,
+            filled_until: None,
+            silent: false,
         };
         session.send_sender_report(now);
         {
@@ -178,11 +259,35 @@ impl Player {
         Ok(())
     }
 
-    /// Queues one AAC frame with its AirPlay RTP timestamp.
-    pub fn push(&self, rtp: u32, frame: Vec<u8>) {
+    /// Starts a new stream and returns its number for [`Player::push`]. Drops
+    /// the frames and the anchor of the previous stream: a paused sender can
+    /// leave minutes of frames queued, and its data connection can still
+    /// deliver frames after the new stream has started.
+    pub fn new_stream(&self) -> u64 {
         let (lock, cvar) = &*self.state;
-        lock.lock().unwrap().queue.push_back((rtp, frame));
+        let mut state = lock.lock().unwrap();
+        state.stream += 1;
+        state.queue.clear();
+        state.rejected = None;
+        state.anchor = None;
         cvar.notify_all();
+        state.stream
+    }
+
+    /// Queues one AAC frame with its 23-bit sequence number and AirPlay RTP
+    /// timestamp. Frames of an older stream, and frames that the last flush
+    /// covers, are dropped.
+    pub fn push(&self, stream: u64, seq: u32, rtp: u32, data: Vec<u8>) {
+        let (lock, cvar) = &*self.state;
+        let mut state = lock.lock().unwrap();
+        if state.stream != stream || state.rejected.is_some_and(|f| f.covers(seq)) {
+            return;
+        }
+        let wake = state.queue.is_empty();
+        state.queue.push_back(Frame { seq, rtp, data });
+        if wake {
+            cvar.notify_all();
+        }
     }
 
     /// Sets the play anchor. `None` pauses: queued frames stay but nothing
@@ -192,10 +297,23 @@ impl Player {
         let mut state = lock.lock().unwrap();
         let mute = anchor.is_none() && self.silence_in_flight(&mut state);
         state.anchor = anchor;
+        state.paused_since = anchor.is_none().then(Instant::now);
+        let restart = match (anchor, &state.session, state.wanted) {
+            (Some(_), None, Some(format)) => Some(format),
+            _ => None,
+        };
         cvar.notify_all();
         drop(state);
         if mute {
             let _ = self.device.set_muted(true);
+        }
+        if let Some(format) = restart {
+            let player = self.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = player.start(format) {
+                    eprintln!("cannot restart the Cast session: {e}");
+                }
+            });
         }
     }
 
@@ -223,15 +341,16 @@ impl Player {
         self.state.0.lock().unwrap().anchor
     }
 
-    /// Drops queued frames with RTP time before `until`, or all of them, and
-    /// mutes audio already sent.
-    pub fn flush(&self, until: Option<u32>) {
+    /// Drops the frames that `flush` covers, also those that arrive later,
+    /// and mutes audio already sent. `None` drops all queued frames.
+    pub fn flush(&self, flush: Option<Flush>) {
         let (lock, cvar) = &*self.state;
         let mut state = lock.lock().unwrap();
-        match until {
-            Some(until) => state
-                .queue
-                .retain(|(rtp, _)| (rtp.wrapping_sub(until) as i32) >= 0),
+        match flush {
+            Some(flush) => {
+                state.queue.retain(|f| !flush.covers(f.seq));
+                state.rejected = Some(flush);
+            }
             None => state.queue.clear(),
         }
         let mute = self.silence_in_flight(&mut state);
@@ -332,6 +451,9 @@ impl Player {
             for rtcp in streaming::parse_rtcp(&buf[..n], session.sender.latest_frame_id())
             {
                 if let Rtcp::Feedback(feedback) = rtcp {
+                    if trace() && !feedback.nacks.is_empty() {
+                        eprintln!("receiver reports lost {:?}", feedback.nacks);
+                    }
                     for packet in session.sender.on_feedback(&feedback) {
                         let _ = session.sock.send(&packet);
                     }
@@ -347,6 +469,18 @@ impl Player {
             let now = Instant::now();
             let mut wake = now + Duration::from_secs(3600);
             let anchor = state.anchor;
+            if let Some(paused) = state.paused_since.filter(|_| state.session.is_some()) {
+                if now >= paused + IDLE_STOP {
+                    state.paused_since = None;
+                    let app = state.session.take().unwrap().app;
+                    drop(state);
+                    eprintln!("paused for {IDLE_STOP:?}, ending the Cast session");
+                    let _ = self.device.stop(&app);
+                    state = lock.lock().unwrap();
+                    continue;
+                }
+                wake = wake.min(paused + IDLE_STOP);
+            }
             if let Some(session) = state.session.as_mut() {
                 if now >= session.next_sr {
                     session.send_sender_report(now);
@@ -361,35 +495,77 @@ impl Player {
                     wake = wake.min(unmute_at);
                 }
             }
-            if let (Some(anchor), Some(_)) = (anchor, state.session.as_ref()) {
-                while let Some(&(rtp, _)) = state.queue.front() {
+            let lead = Session::total_delay() + SEND_MARGIN;
+            let mut next_audio = None;
+            if let (Some(mut anchor), Some(_)) = (anchor, state.session.as_ref()) {
+                while let Some(rtp) = state.queue.front().map(|f| f.rtp) {
                     let session = state.session.as_ref().unwrap();
-                    let rate = f64::from(session.format.sample_rate);
-                    let offset = rtp.wrapping_sub(anchor.rtp) as i32;
-                    let play_at = if offset >= 0 {
-                        anchor.at + Duration::from_secs_f64(f64::from(offset) / rate)
-                    } else {
-                        anchor.at - Duration::from_secs_f64(f64::from(-offset) / rate)
-                    };
-                    let send_at = play_at
-                        .checked_sub(Session::total_delay() + SEND_MARGIN)
-                        .unwrap_or(now);
+                    let duration = session.frame_duration();
+                    let filled_until = session.filled_until;
+                    let silent = session.silent;
+                    let mut play_at = anchor.play_at(rtp, session.format.sample_rate);
+                    // A resume with less lead than `lead` overlaps silence
+                    // already sent. Audio then starts where that silence ends.
+                    if let Some(filled) = filled_until
+                        && silent
+                        && play_at + duration / 2 < filled
+                    {
+                        let shift = filled - play_at;
+                        if trace() {
+                            eprintln!("start delayed by {shift:?} after silence");
+                        }
+                        anchor.at += shift;
+                        state.anchor = Some(anchor);
+                        play_at = filled;
+                    }
+                    // The first frame of a new session, for example after
+                    // an idle stop, is often late. Audio then starts as soon
+                    // as the device can play it, so its start is not lost.
+                    let earliest = now + Session::total_delay();
+                    if filled_until.is_none() && play_at < earliest {
+                        eprintln!("start delayed by {:?}", earliest - play_at);
+                        anchor.at += earliest - play_at;
+                        state.anchor = Some(anchor);
+                        play_at = earliest;
+                    }
+                    let send_at = play_at.checked_sub(lead).unwrap_or(now);
                     if send_at > now {
                         wake = wake.min(send_at);
+                        next_audio = Some(play_at);
                         break;
                     }
-                    let (_, frame) = state.queue.pop_front().unwrap();
+                    let frame = state.queue.pop_front().unwrap().data;
                     if play_at + FRAME_DURATION_SLACK < now + DEVICE_OUTPUT_DELAY {
+                        if trace() {
+                            eprintln!("drop late frame rtp {rtp}");
+                        }
                         continue;
                     }
                     let session = state.session.as_mut().unwrap();
                     let cast_rtp = session.rtp_at(play_at);
-                    let frame_end = play_at
-                        + Duration::from_secs_f64(f64::from(FRAME_SAMPLES) / rate);
-                    for packet in session.sender.frame(cast_rtp, &frame) {
-                        let _ = session.sock.send(&packet);
+                    if trace() {
+                        eprintln!(
+                            "send rtp {rtp} cast {cast_rtp} late {:?} bytes {}",
+                            now.checked_duration_since(send_at),
+                            frame.len()
+                        );
                     }
-                    state.heard_until = Some(frame_end);
+                    session.send_frame(play_at, &frame, false);
+                    state.heard_until = session.filled_until;
+                }
+            }
+            if let Some(session) = state.session.as_mut() {
+                while let Some(filled) = session.filled_until {
+                    if next_audio.is_some_and(|at| at < filled + session.frame_duration())
+                    {
+                        break;
+                    }
+                    let send_at = filled.checked_sub(lead).unwrap_or(now);
+                    if send_at > now {
+                        wake = wake.min(send_at);
+                        break;
+                    }
+                    session.send_frame(filled, &SILENT_FRAME, true);
                 }
             }
             let timeout = wake.saturating_duration_since(Instant::now());
@@ -402,3 +578,43 @@ impl Player {
 /// sent late.
 const FRAME_DURATION_SLACK: Duration =
     Duration::from_micros(1_000_000 * FRAME_SAMPLES as u64 / 44_100);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_until_covers_earlier_sequence_numbers() {
+        let flush = Flush {
+            from: None,
+            until: 1000,
+        };
+        assert!(flush.covers(999));
+        assert!(flush.covers(1));
+        assert!(!flush.covers(1000));
+        assert!(!flush.covers(1001));
+    }
+
+    #[test]
+    fn flush_handles_the_23_bit_wrap() {
+        let flush = Flush {
+            from: None,
+            until: 5,
+        };
+        assert!(flush.covers(SEQ_MASK));
+        assert!(flush.covers(SEQ_MASK - 100));
+        assert!(!flush.covers(6));
+    }
+
+    #[test]
+    fn flush_range_keeps_frames_before_from() {
+        let flush = Flush {
+            from: Some(100),
+            until: 200,
+        };
+        assert!(!flush.covers(99));
+        assert!(flush.covers(100));
+        assert!(flush.covers(199));
+        assert!(!flush.covers(200));
+    }
+}
