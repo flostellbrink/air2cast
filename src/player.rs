@@ -42,6 +42,9 @@ const UNMUTE_MARGIN: Duration = Duration::from_millis(50);
 /// A pause this long ends the Cast session. Senders such as Music never end
 /// a paused stream, and the session sends silence while it runs.
 const IDLE_STOP: Duration = Duration::from_secs(600);
+/// At about 6 ppm of drift, 30 minutes give about 11 ms, about half of the
+/// random offset that a new session can bring.
+const MAX_SESSION_AGE: Duration = Duration::from_secs(1800);
 /// The most that the start of a new session may move the sender's timeline.
 /// A start after an idle stop needs up to about 1 s.
 const MAX_START_SHIFT: Duration = Duration::from_millis(1500);
@@ -326,6 +329,21 @@ impl Player {
         let (lock, cvar) = &*self.state;
         let mut state = lock.lock().unwrap();
         let mute = anchor.is_none() && self.silence_in_flight(&mut state);
+        // The device plays on its own clock, so its drift against the sender
+        // grows for as long as one session runs. A play after a pause or a
+        // track change starts a new session once the old one is too old.
+        let resumed = anchor.is_some() && state.anchor.is_none();
+        if resumed
+            && state
+                .session
+                .as_ref()
+                .is_some_and(|s| s.started.elapsed() > MAX_SESSION_AGE)
+        {
+            eprintln!(
+                "Cast session is older than {MAX_SESSION_AGE:?}, starting a new one"
+            );
+            state.session = None;
+        }
         state.anchor = anchor;
         state.paused_since = anchor.is_none().then(Instant::now);
         let restart = match (anchor, &state.session, state.wanted) {
