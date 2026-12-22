@@ -7,6 +7,7 @@ name = "air2cast"
 version = "0.1.0"
 dependencies = [
  "alac",
+ "alac-encoder",
  "cpal",
  "crypto-bigint",
  "if-addrs",
@@ -26,6 +27,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "498a34d3cad5f3b23cc217ab489424ebcfffed186e30ad5ac02624e50df2c2b8"
 dependencies = [
  "mp4parse",
+]
+
+[[package]]
+name = "alac-encoder"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a32a4e6eec2ede679898711c25120685f4cd472be57be0b98642312232b9f29"
+dependencies = [
+ "log",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::audio::{BufferedFramer, Decryptor, Encoding};
+use super::audio::{BufferedFramer, Decryptor, Encoding, Packet};
 use super::events::Events;
 use super::fairplay;
 use super::pairing::{
@@ -18,6 +18,7 @@ use super::receiver::{Receiver, SOURCE_VERSION};
 use crate::player::{Anchor, Flush, Format, Player};
 use crate::plist::{self, Value};
 use crate::rtsp::{self, Request, Response};
+use crate::transcode::Transcoder;
 
 const PLIST: &str = "application/x-apple-binary-plist";
 const OCTETS: &str = "application/octet-stream";
@@ -396,14 +397,23 @@ impl Server {
             ));
             let control = UdpSocket::bind(("0.0.0.0", 0))?;
             let control_port = control.local_addr()?.port();
-            std::thread::spawn(move || drain_udp(control));
+            let key = || -> io::Result<[u8; 32]> {
+                stream
+                    .get("shk")
+                    .and_then(Value::as_bytes)
+                    .and_then(|k| k.try_into().ok())
+                    .ok_or_else(|| io::Error::other("SETUP has no stream key"))
+            };
             let data_port = match kind {
+                96 => {
+                    let key = key()?;
+                    self.player.start(Format::opus())?;
+                    let stream = self.player.new_stream();
+                    self.realtime_stream(key, stream, control)?
+                }
                 103 => {
-                    let key: [u8; 32] = stream
-                        .get("shk")
-                        .and_then(Value::as_bytes)
-                        .and_then(|k| k.try_into().ok())
-                        .ok_or_else(|| io::Error::other("SETUP has no stream key"))?;
+                    std::thread::spawn(move || drain_udp(control));
+                    let key = key()?;
                     // macOS 27 sends no "sr", only the audioFormat bit.
                     let rate = stream
                         .get("sr")
@@ -413,13 +423,12 @@ impl Server {
                             _ => None,
                         })
                         .unwrap_or(44100);
-                    self.player.start(Format {
-                        sample_rate: rate as u32,
-                    })?;
+                    self.player.start(Format::aac(rate as u32))?;
                     let stream = self.player.new_stream();
                     self.buffered_stream(key, stream)?
                 }
                 _ => {
+                    std::thread::spawn(move || drain_udp(control));
                     log::info(&format!(
                         "stream type {kind} is not supported yet: {stream:?}"
                     ));
@@ -437,6 +446,54 @@ impl Server {
             ]));
         }
         Ok(Value::from([("streams", Value::Array(replies))]))
+    }
+
+    /// Receives a realtime stream: ALAC over UDP, with timing packets on
+    /// `control`. Each packet is transcoded to Opus and queued.
+    fn realtime_stream(
+        &self,
+        key: [u8; 32],
+        stream: u64,
+        control: UdpSocket,
+    ) -> io::Result<u16> {
+        let data = UdpSocket::bind(("0.0.0.0", 0))?;
+        let port = data.local_addr()?.port();
+        let state = Arc::new(Mutex::new(Realtime::new(
+            self.player.clone(),
+            stream,
+            Transcoder::airplay(REALTIME_BITRATE).map_err(io::Error::other)?,
+        )));
+        let timing = Arc::clone(&state);
+        let clock = self.clock.clone();
+        std::thread::Builder::new()
+            .name("realtime-control".into())
+            .spawn(move || {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = control.recv(&mut buf) {
+                    if let Some(sync) = parse_sync(&buf[..n]) {
+                        let at = clock
+                            .as_ref()
+                            .and_then(|c| {
+                                c.to_local(Some(sync.clock_id), sync.network_ns)
+                            })
+                            .unwrap_or_else(Instant::now);
+                        timing.lock().unwrap().set_anchor(sync.rtp, at);
+                    }
+                }
+            })?;
+        std::thread::Builder::new()
+            .name("realtime-audio".into())
+            .spawn(move || {
+                let decryptor = Decryptor::new(&key);
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = data.recv(&mut buf) {
+                    match decryptor.decrypt_realtime(&buf[..n]) {
+                        Ok(packet) => state.lock().unwrap().push(&packet),
+                        Err(_) => log::debug("realtime packet failed to decrypt"),
+                    }
+                }
+            })?;
+        Ok(port)
     }
 
     /// Listens for the buffered audio connection and queues its frames.
@@ -471,7 +528,7 @@ impl Server {
                             log::info(&format!("buffered audio encoding {this:?}"));
                             encoding = Some(this);
                             if let Some(rate) = this.sample_rate()
-                                && let Err(e) = player.start(Format { sample_rate: rate })
+                                && let Err(e) = player.start(Format::aac(rate))
                             {
                                 log::info(&format!("cannot switch to {rate} Hz: {e}"));
                             }
@@ -546,6 +603,146 @@ impl Connection {
     }
 }
 
+const REALTIME_BITRATE: i32 = 256_000;
+const REALTIME_RATE: i64 = 44_100;
+/// The longest gap in a realtime stream that silence fills. A longer one
+/// starts the timeline again.
+const MAX_REALTIME_GAP: i64 = 2 * REALTIME_RATE;
+/// A new anchor that moves the play time by less than this is the same
+/// timeline seen through a noisy clock, and is ignored: every change moves
+/// the frame timestamps, which the device does not tolerate.
+const ANCHOR_TOLERANCE: Duration = Duration::from_millis(5);
+
+/// A realtime timing packet: RTP time `rtp` plays at sender clock time
+/// `network_ns`.
+struct Sync {
+    rtp: u32,
+    network_ns: i128,
+    clock_id: u64,
+}
+
+/// Parses a timing packet (type 0x57, 28 bytes). It holds the RTP time that
+/// plays at the given PTP time, the PTP time in nanoseconds, the RTP time
+/// that the sender sends at that moment, and the PTP clock ID.
+fn parse_sync(buf: &[u8]) -> Option<Sync> {
+    if buf.len() < 28 || buf[1] & 0x7f != 0x57 {
+        return None;
+    }
+    let be32 = |i: usize| u32::from_be_bytes(buf[i..i + 4].try_into().unwrap());
+    let be64 = |i: usize| u64::from_be_bytes(buf[i..i + 8].try_into().unwrap());
+    Some(Sync {
+        rtp: be32(4),
+        network_ns: i128::from(be64(8)),
+        clock_id: be64(20),
+    })
+}
+
+/// Turns a realtime ALAC stream into timed Opus frames. The Opus timeline
+/// starts at the first ALAC packet: ALAC time `base` is Opus time 0, after
+/// the resampler delay.
+struct Realtime {
+    player: Player,
+    stream: u64,
+    transcoder: Transcoder,
+    base: Option<u32>,
+    next: u32,
+    frames_out: u64,
+    /// The latest timing packet, in ALAC time.
+    sync: Option<(u32, Instant)>,
+    applied: Option<Anchor>,
+    opus: Vec<Vec<u8>>,
+}
+
+impl Realtime {
+    fn new(player: Player, stream: u64, transcoder: Transcoder) -> Self {
+        Self {
+            player,
+            stream,
+            transcoder,
+            base: None,
+            next: 0,
+            frames_out: 0,
+            sync: None,
+            applied: None,
+            opus: Vec::new(),
+        }
+    }
+
+    /// The Opus time of ALAC time `rtp`.
+    fn opus_time(&self, base: u32, rtp: u32) -> u32 {
+        let alac = i64::from(rtp.wrapping_sub(base) as i32);
+        let delay = self.transcoder.output_delay() as i64;
+        (alac * i64::from(crate::transcode::OPUS_RATE) / REALTIME_RATE + delay) as u32
+    }
+
+    fn set_anchor(&mut self, rtp: u32, at: Instant) {
+        self.sync = Some((rtp, at));
+        self.apply_anchor();
+    }
+
+    fn apply_anchor(&mut self) {
+        let (Some(base), Some((rtp, at))) = (self.base, self.sync) else {
+            return;
+        };
+        let anchor = Anchor {
+            rtp: self.opus_time(base, rtp),
+            at,
+        };
+        let same = self.applied.is_some_and(|old| {
+            let offset = anchor.rtp.wrapping_sub(old.rtp) as i32;
+            let expected = old.at
+                + Duration::from_secs_f64(
+                    f64::from(offset.max(0)) / f64::from(crate::transcode::OPUS_RATE),
+                );
+            let diff = if expected > at {
+                expected - at
+            } else {
+                at - expected
+            };
+            offset >= 0 && diff < ANCHOR_TOLERANCE
+        });
+        if !same {
+            self.applied = Some(anchor);
+            self.player.set_anchor(Some(anchor));
+        }
+    }
+
+    fn push(&mut self, packet: &Packet) {
+        if self.base.is_some() {
+            let gap = i64::from(packet.timestamp.wrapping_sub(self.next) as i32);
+            if gap < 0 {
+                return;
+            }
+            if gap > MAX_REALTIME_GAP {
+                log::info(&format!("realtime gap of {gap} samples, starting again"));
+                self.base = None;
+                self.applied = None;
+                return self.push(packet);
+            }
+            if gap > 0 {
+                let _ = self.transcoder.push_silence(gap as usize, &mut self.opus);
+            }
+        } else {
+            self.base = Some(packet.timestamp);
+            self.frames_out = 0;
+            self.apply_anchor();
+        }
+        if let Err(e) = self.transcoder.push(&packet.payload, &mut self.opus) {
+            log::debug(&format!("realtime packet failed to decode: {e}"));
+        }
+        self.next = packet.timestamp.wrapping_add(REALTIME_FRAMES);
+        for frame in self.opus.drain(..) {
+            let rtp = (self.frames_out * crate::transcode::OPUS_FRAME as u64) as u32;
+            let seq = (self.frames_out & 0x7f_ffff) as u32;
+            self.player.push(self.stream, seq, rtp, frame);
+            self.frames_out += 1;
+        }
+    }
+}
+
+/// Frames in one realtime ALAC packet.
+const REALTIME_FRAMES: u32 = 352;
+
 /// Writes one AAC-LC frame with an ADTS header, for offline checks.
 fn dump_adts(out: &mut std::fs::File, encoding: Encoding, frame: &[u8]) {
     let rate_index: u8 = if encoding.sample_rate() == Some(48000) {
@@ -574,7 +771,18 @@ fn drain(mut sock: TcpStream) {
 
 fn drain_udp(sock: UdpSocket) {
     let mut buf = [0u8; 2048];
-    while sock.recv(&mut buf).is_ok() {}
+    let port = sock.local_addr().map_or(0, |a| a.port());
+    let mut count = 0u64;
+    while let Ok(n) = sock.recv(&mut buf) {
+        count += 1;
+        if count <= 20 || count.is_power_of_two() {
+            let head: String = buf[..n.min(40)]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            log::debug(&format!("udp {port} packet {count}: {n} bytes {head}"));
+        }
+    }
 }
 
 mod log {

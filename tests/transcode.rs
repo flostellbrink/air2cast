@@ -52,7 +52,40 @@ fn alac_to_opus_keeps_the_level() {
     }
     // 0.25 s of input, less one resampler chunk of 4096 frames.
     assert!(opus.len() >= 15, "{} Opus packets", opus.len());
+    assert_level(&opus);
+}
 
+/// AirPlay realtime audio: 352 frames per ALAC packet, 16 bits, 44.1 kHz.
+#[test]
+fn airplay_realtime_alac_to_opus_keeps_the_level() {
+    use alac_encoder::{AlacEncoder, FormatDescription};
+    let input = FormatDescription::pcm::<i16>(44_100.0, 2);
+    let output = FormatDescription::alac(44_100.0, 352, 2);
+    let mut encoder = AlacEncoder::new(&output);
+    let mut transcoder = Transcoder::airplay(256_000).unwrap();
+    let mut packet = vec![0u8; output.max_packet_size()];
+    let mut opus = Vec::new();
+    let mut n = 0u32;
+    for _ in 0..32 {
+        let mut pcm = Vec::with_capacity(352 * 4);
+        for _ in 0..352 {
+            let t = f64::from(n) / 44_100.0;
+            let s =
+                (0.3 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin() * 32767.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+            pcm.extend_from_slice(&s.to_le_bytes());
+            n += 1;
+        }
+        let size = encoder.encode(&input, &pcm, &mut packet);
+        transcoder.push(&packet[..size], &mut opus).unwrap();
+    }
+    // 32 packets of 352 frames are 0.255 s.
+    assert!(opus.len() >= 20, "{} Opus packets", opus.len());
+    assert_level(&opus);
+}
+
+/// Decodes `opus` and checks that it holds a sine of amplitude 0.3.
+fn assert_level(opus: &[Vec<u8>]) {
     let mut decoder = OpusDecoder::new(48_000, 2).unwrap();
     let mut pcm = vec![0.0f32; OPUS_FRAME * 2];
     let (mut sum, mut count) = (0.0f64, 0usize);

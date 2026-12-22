@@ -30,6 +30,22 @@ fn error(e: impl fmt::Display) -> Error {
     Error(e.to_string())
 }
 
+/// One 10 ms Opus packet of stereo silence.
+pub fn silent_frame() -> &'static [u8] {
+    static FRAME: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    FRAME.get_or_init(|| {
+        let mut encoder =
+            OpusEncoder::new(OPUS_RATE as i32, CHANNELS, Application::Audio)
+                .expect("Opus encoder for 48 kHz stereo");
+        let mut packet = vec![0; MAX_PACKET_BYTES];
+        let n = encoder
+            .encode(&[0.0; OPUS_FRAME * CHANNELS], OPUS_FRAME, &mut packet)
+            .expect("encode silence");
+        packet.truncate(n);
+        packet
+    })
+}
+
 pub struct Transcoder {
     decoder: alac::Decoder,
     resampler: Async<f32>,
@@ -48,7 +64,7 @@ impl Transcoder {
     /// The ALAC stream of AirPlay 2 realtime audio: 352 frames per packet,
     /// 16 bits, stereo, 44.1 kHz. SETUP does not describe it.
     pub fn airplay(bitrate: i32) -> Result<Self, Error> {
-        let fmtp = "96 352 0 16 40 10 14 2 255 0 0 44100";
+        let fmtp = "352 0 16 40 10 14 2 255 0 0 44100";
         Self::new(
             alac::StreamInfo::from_sdp_format_parameters(fmtp).map_err(error)?,
             bitrate,
@@ -104,6 +120,11 @@ impl Transcoder {
         })
     }
 
+    /// The delay of the resampler, in output frames.
+    pub fn output_delay(&self) -> usize {
+        self.resampler.output_delay()
+    }
+
     /// Plays the audio this much faster (above 1) or slower, within 0.1%.
     pub fn set_speed(&mut self, speed: f64) -> Result<(), Error> {
         self.resampler
@@ -120,6 +141,21 @@ impl Transcoder {
             .map_err(error)?;
         self.input
             .extend(samples.iter().map(|&s| s as f32 * self.scale));
+        self.process(out)
+    }
+
+    /// Adds `frames` frames of silence at the input rate, for a lost packet,
+    /// so that the output keeps its timeline.
+    pub fn push_silence(
+        &mut self,
+        frames: usize,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), Error> {
+        self.input.resize(self.input.len() + frames * CHANNELS, 0.0);
+        self.process(out)
+    }
+
+    fn process(&mut self, out: &mut Vec<Vec<u8>>) -> Result<(), Error> {
         loop {
             let need = self.resampler.input_frames_next();
             if self.input.len() < need * CHANNELS {

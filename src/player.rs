@@ -34,7 +34,6 @@ const SR_INTERVAL: Duration = Duration::from_millis(500);
 const SR_BURST: Duration = Duration::from_millis(150);
 const SR_BURST_INTERVAL: Duration = Duration::from_millis(10);
 const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
-const FRAME_SAMPLES: u32 = 1024;
 /// A device mute is heard this long after the request (measured 75 ms).
 const MUTE_DELAY: Duration = Duration::from_millis(80);
 /// The mute ends this long after the last sent frame has played.
@@ -51,7 +50,37 @@ const MAX_START_SHIFT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Format {
+    pub codec: Codec,
     pub sample_rate: u32,
+    /// Samples per channel in one frame.
+    pub frame_samples: u32,
+}
+
+impl Format {
+    /// AAC-LC frames that pass through from a buffered AirPlay stream.
+    pub fn aac(sample_rate: u32) -> Self {
+        Self {
+            codec: Codec::Aac,
+            sample_rate,
+            frame_samples: 1024,
+        }
+    }
+
+    /// 10 ms Opus frames from [`crate::transcode`].
+    pub fn opus() -> Self {
+        Self {
+            codec: Codec::Opus,
+            sample_rate: crate::transcode::OPUS_RATE,
+            frame_samples: crate::transcode::OPUS_FRAME as u32,
+        }
+    }
+
+    fn silent_frame(&self) -> &'static [u8] {
+        match self.codec {
+            Codec::Aac => &SILENT_AAC_FRAME,
+            Codec::Opus => crate::transcode::silent_frame(),
+        }
+    }
 }
 
 /// The local time at which AirPlay RTP time `rtp` plays.
@@ -76,7 +105,7 @@ impl Anchor {
 }
 
 /// One AAC-LC frame of stereo silence, at any sample rate.
-const SILENT_FRAME: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
+const SILENT_AAC_FRAME: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
 
 struct Session {
     app: App,
@@ -101,7 +130,7 @@ impl Session {
 
     fn frame_duration(&self) -> Duration {
         Duration::from_secs_f64(
-            f64::from(FRAME_SAMPLES) / f64::from(self.format.sample_rate),
+            f64::from(self.format.frame_samples) / f64::from(self.format.sample_rate),
         )
     }
 
@@ -262,7 +291,7 @@ impl Player {
         let app = self.device.launch(AUDIO_MIRRORING_APP_ID)?;
         let ssrc = 1;
         let config = StreamConfig {
-            codec: Codec::Aac,
+            codec: format.codec,
             sample_rate: format.sample_rate,
             channels: 2,
             bit_rate: 256_000,
@@ -599,7 +628,9 @@ impl Player {
                         break;
                     }
                     let frame = state.queue.pop_front().unwrap().data;
-                    if play_at + FRAME_DURATION_SLACK < now + DEVICE_OUTPUT_DELAY {
+                    // A frame whose play time has passed by more than one
+                    // frame is dropped, not sent late.
+                    if play_at + duration < now + DEVICE_OUTPUT_DELAY {
                         if trace() {
                             eprintln!("{:.3} drop late frame rtp {rtp}", unix_now());
                         }
@@ -630,7 +661,8 @@ impl Player {
                         wake = wake.min(send_at);
                         break;
                     }
-                    session.send_frame(filled, &SILENT_FRAME, true);
+                    let silence = session.format.silent_frame();
+                    session.send_frame(filled, silence, true);
                 }
             }
             let timeout = wake.saturating_duration_since(Instant::now());
@@ -638,11 +670,6 @@ impl Player {
         }
     }
 }
-
-/// A frame whose play time has passed by more than this is dropped, not
-/// sent late.
-const FRAME_DURATION_SLACK: Duration =
-    Duration::from_micros(1_000_000 * FRAME_SAMPLES as u64 / 44_100);
 
 #[cfg(test)]
 mod tests {

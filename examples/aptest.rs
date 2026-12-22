@@ -172,6 +172,108 @@ fn ptp_master(host: &str) {
     }
 }
 
+/// Sends a realtime stream like macOS system audio: an ALAC sine of
+/// TONE_HZ (default 18000) in packets of 352 frames over UDP, and a timing
+/// packet each second on the control port. The timing packet says which
+/// frame plays now; the sender runs REALTIME_LATENCY_MS (default 1750)
+/// ahead of it, as macOS does. Prints the Unix time at which frame 0 plays.
+fn realtime(ctl: &mut Control, host: &str, secs: f64) {
+    use alac_encoder::{AlacEncoder, FormatDescription};
+    const RATE: f64 = 44_100.0;
+    const FRAMES: u32 = 352;
+    let key = [0x5au8; 32];
+    let stream = ctl.plist(
+        "SETUP",
+        "rtsp://air2cast/1",
+        &Value::from([(
+            "streams",
+            Value::from(vec![Value::from([
+                ("type", Value::from(96u64)),
+                ("ct", Value::from(2u64)),
+                ("sr", Value::from(44_100u64)),
+                ("spf", Value::from(u64::from(FRAMES))),
+                ("shk", Value::from(&key[..])),
+                ("audioFormat", Value::from(0x4_0000u64)),
+                ("latencyMin", Value::from(11_025u64)),
+                ("latencyMax", Value::from(88_200u64)),
+            ])]),
+        )]),
+    );
+    let reply = stream
+        .get("streams")
+        .and_then(Value::as_array)
+        .and_then(|s| s.first())
+        .unwrap();
+    let port = |key| reply.get(key).and_then(Value::as_u64).unwrap() as u16;
+    let (data_port, control_port) = (port("dataPort"), port("controlPort"));
+    ctl.call("RECORD", "rtsp://air2cast/1", "", Vec::new());
+
+    let sock = std::net::UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+    let aead = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key).unwrap());
+    let input = FormatDescription::pcm::<i16>(RATE, 2);
+    let output = FormatDescription::alac(RATE, FRAMES, 2);
+    let mut encoder = AlacEncoder::new(&output);
+    let mut alac = vec![0u8; output.max_packet_size()];
+    let tone: f64 = std::env::var("TONE_HZ").map_or(18_000.0, |s| s.parse().unwrap());
+    let latency = std::env::var("REALTIME_LATENCY_MS")
+        .map_or(1.75, |s| s.parse::<f64>().unwrap() / 1000.0);
+
+    let ts0: u32 = 0xc18b_f27d;
+    let start = Instant::now();
+    let start_unix = unix();
+    println!("play_unix {:.6}", start_unix + latency);
+    let packets = (secs * RATE / f64::from(FRAMES)) as u32;
+    let mut next_sync = start;
+    for k in 0..packets {
+        let due = start + Duration::from_secs_f64(f64::from(k * FRAMES) / RATE);
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        let now = Instant::now();
+        if now >= next_sync {
+            let sent = (now - start).as_secs_f64();
+            let playing = ts0.wrapping_add(((sent - latency) * RATE) as i64 as u32);
+            let sending = ts0.wrapping_add((sent * RATE) as u32);
+            let mut sync = vec![0x90, 0xd7, 0x00, 0x06];
+            sync.extend_from_slice(&playing.to_be_bytes());
+            sync.extend_from_slice(&(master_ns(unix()) as u64).to_be_bytes());
+            sync.extend_from_slice(&sending.to_be_bytes());
+            sync.extend_from_slice(&PTP_CLOCK_ID.to_be_bytes());
+            let _ = sock.send_to(&sync, (host, control_port));
+            next_sync = now + Duration::from_secs(1);
+        }
+        let mut pcm = Vec::with_capacity(FRAMES as usize * 4);
+        for i in 0..FRAMES {
+            let t = f64::from(k * FRAMES + i) / RATE;
+            let s =
+                (0.3 * (2.0 * std::f64::consts::PI * tone * t).sin() * 32767.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let size = encoder.encode(&input, &pcm, &mut alac);
+        let seq = (0x3ffc + k) & 0xffff;
+        let ts = ts0.wrapping_add(k * FRAMES);
+        let mut header = vec![0x80, 0x60];
+        header.extend_from_slice(&(seq as u16).to_be_bytes());
+        header.extend_from_slice(&ts.to_be_bytes());
+        header.extend_from_slice(&0u32.to_be_bytes());
+        let nonce8 = u64::from(k).to_le_bytes();
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&nonce8);
+        let mut body = alac[..size].to_vec();
+        aead.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(&header[4..12]),
+            &mut body,
+        )
+        .unwrap();
+        let mut out = header;
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&nonce8);
+        let _ = sock.send_to(&out, (host, data_port));
+    }
+}
+
 fn adts_frames(data: &[u8]) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     let mut i = 0;
@@ -258,6 +360,13 @@ fn main() {
     let events = TcpStream::connect((host.as_str(), event_port as u16)).unwrap();
     let event_secret = secret.clone();
     std::thread::spawn(move || print_events(events, &event_secret));
+
+    if std::env::var_os("REALTIME").is_some() {
+        realtime(&mut ctl, &host, secs);
+        ctl.plist("TEARDOWN", "rtsp://air2cast/1", &Value::Dict(Vec::new()));
+        println!("done");
+        return;
+    }
 
     let key = [0x3cu8; 32];
     let stream = ctl.plist(
