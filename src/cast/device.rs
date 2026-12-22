@@ -356,6 +356,33 @@ impl Device {
             .map(drop)
     }
 
+    /// Starts `app_id` fresh: stops it first if it runs. The audio mirroring
+    /// app ends itself about 30 s after a second OFFER, so each Cast
+    /// Streaming session needs its own start of the app.
+    pub fn relaunch(&self, app_id: &str) -> io::Result<App> {
+        if let Some(old) = self.app().filter(|a| a.app_id == app_id) {
+            self.stop(&old)?;
+            let deadline = Instant::now() + REPLY_TIMEOUT;
+            let (lock, cvar) = &*self.state;
+            let mut state = lock.lock().unwrap();
+            while state
+                .app
+                .as_ref()
+                .is_some_and(|a| a.session_id == old.session_id)
+            {
+                let now = Instant::now();
+                if state.closed || now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "stop timed out",
+                    ));
+                }
+                state = cvar.wait_timeout(state, deadline - now).unwrap().0;
+            }
+        }
+        self.launch(app_id)
+    }
+
     /// Starts `app_id`, or uses it when it already runs, and connects to it.
     pub fn launch(&self, app_id: &str) -> io::Result<App> {
         if self.app().is_none_or(|a| a.app_id != app_id) {

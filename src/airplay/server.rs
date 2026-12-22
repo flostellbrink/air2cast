@@ -407,8 +407,10 @@ impl Server {
             let data_port = match kind {
                 96 => {
                     let key = key()?;
-                    self.player.start(Format::opus())?;
+                    // The new stream first drops the frames of the old one,
+                    // so none of them goes into the new Cast session.
                     let stream = self.player.new_stream();
+                    self.player.start(Format::opus())?;
                     self.realtime_stream(key, stream, control)?
                 }
                 103 => {
@@ -423,8 +425,8 @@ impl Server {
                             _ => None,
                         })
                         .unwrap_or(44100);
-                    self.player.start(Format::aac(rate as u32))?;
                     let stream = self.player.new_stream();
+                    self.player.start(Format::aac(rate as u32))?;
                     self.buffered_stream(key, stream)?
                 }
                 _ => {

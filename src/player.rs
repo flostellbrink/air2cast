@@ -282,13 +282,16 @@ impl Player {
             if state.session.as_ref().is_some_and(|s| s.format == format) {
                 return Ok(());
             }
+            // The old session goes first, so that the stop of its app does
+            // not count as another app taking the device.
+            state.session = None;
         }
         let device_ip: IpAddr = self
             .device
             .peer_addr()
             .ok_or(io::ErrorKind::NotConnected)?
             .ip();
-        let app = self.device.launch(AUDIO_MIRRORING_APP_ID)?;
+        let app = self.device.relaunch(AUDIO_MIRRORING_APP_ID)?;
         let ssrc = 1;
         let config = StreamConfig {
             codec: format.codec,
