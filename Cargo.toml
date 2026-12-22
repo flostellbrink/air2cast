@@ -15,6 +15,7 @@ socket2 = { version = "0.6.7", features = ["all"] }
 
 [dev-dependencies]
 cpal = "0.18.2"
+opus-pure = "0.2.6"
 
 [profile.release]
 opt-level = 3
