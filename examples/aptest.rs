@@ -7,6 +7,7 @@
 //!
 //! Options in the environment:
 //! - PTP_LEAD_MS: run a PTP master and play this long after the command.
+//! - PTP_SKEW_PPM: make the PTP master clock run this much fast.
 //! - AHEAD_S: send this far ahead of play (default 2).
 //! - PAUSE_AT: pause this many seconds after play.
 //! - RESUME_AFTER_S: then resume like Music: flush, send again from the
@@ -118,8 +119,25 @@ const PTP_CLOCK_ID: u64 = 0xa2c0_0000_0000_0001;
 /// Our PTP master shows Unix time plus this offset.
 const MASTER_OFFSET_S: f64 = 1000.0;
 
+/// PTP_SKEW_PPM makes our PTP master clock run that much fast, like the clock
+/// of a real sender. A receiver that follows the sender's clock plays frame k
+/// earlier on the local clock by skew times k / rate.
+fn skew() -> f64 {
+    static SKEW: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SKEW.get_or_init(|| {
+        std::env::var("PTP_SKEW_PPM").map_or(0.0, |s| s.parse::<f64>().unwrap() * 1e-6)
+    })
+}
+
+/// Unix time at which this program started, the origin of the skew.
+fn origin() -> f64 {
+    static ORIGIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(unix)
+}
+
 fn master_ns(unix: f64) -> i128 {
-    ((unix + MASTER_OFFSET_S) * 1e9) as i128
+    let skewed = origin() + (unix - origin()) * (1.0 + skew());
+    ((skewed + MASTER_OFFSET_S) * 1e9) as i128
 }
 
 fn ptp_message(kind: u8, two_step: bool, seq: u16, ns: i128) -> Vec<u8> {
