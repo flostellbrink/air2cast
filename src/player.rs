@@ -44,9 +44,6 @@ const IDLE_STOP: Duration = Duration::from_secs(600);
 /// At about 6 ppm of drift, 30 minutes give about 11 ms, about half of the
 /// random offset that a new session can bring.
 const MAX_SESSION_AGE: Duration = Duration::from_secs(1800);
-/// The most that the start of a new session may move the sender's timeline.
-/// A start after an idle stop needs up to about 1 s.
-const MAX_START_SHIFT: Duration = Duration::from_millis(1500);
 const RESTART_ATTEMPTS: u32 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,58 +599,35 @@ impl Player {
             }
             let lead = Session::total_delay() + SEND_MARGIN;
             let mut next_audio = None;
-            if let (Some(mut anchor), Some(_)) = (anchor, state.session.as_ref()) {
+            // Each frame plays at the sender's time. A frame that cannot play
+            // then is dropped; moving it would put the speaker out of sync
+            // with the sender and with other speakers.
+            if let (Some(anchor), Some(_)) = (anchor, state.session.as_ref()) {
                 while let Some(rtp) = state.queue.front().map(|f| f.rtp) {
                     let session = state.session.as_ref().unwrap();
                     let duration = session.frame_duration();
-                    let filled_until = session.filled_until;
-                    let silent = session.silent;
-                    let mut play_at = anchor.play_at(rtp, session.format.sample_rate);
-                    // A resume with less lead than `lead` overlaps silence
-                    // already sent. Audio then starts where that silence ends.
-                    if let Some(filled) = filled_until
-                        && silent
-                        && play_at + duration / 2 < filled
-                    {
-                        let shift = filled - play_at;
-                        if trace() {
-                            eprintln!("start delayed by {shift:?} after silence");
-                        }
-                        anchor.at += shift;
-                        state.anchor = Some(anchor);
-                        play_at = filled;
-                    }
-                    // The first frame of a new session, for example after
-                    // an idle stop, is often late. Audio then starts as soon
-                    // as the device can play it, so its start is not lost.
-                    // Frames that are later than that, for example queued
-                    // while the device was away, are dropped to stay in sync.
-                    let earliest = now + Session::total_delay();
-                    if filled_until.is_none()
-                        && play_at < earliest
-                        && earliest - play_at <= MAX_START_SHIFT
-                    {
-                        eprintln!(
-                            "{:.3} start delayed by {:?}",
-                            unix_now(),
-                            earliest - play_at
-                        );
-                        anchor.at += earliest - play_at;
-                        state.anchor = Some(anchor);
-                        play_at = earliest;
-                    }
+                    let overlaps_silence = session.silent
+                        && session.filled_until.is_some_and(|filled| {
+                            anchor.play_at(rtp, session.format.sample_rate) + duration / 2
+                                < filled
+                        });
+                    let play_at = anchor.play_at(rtp, session.format.sample_rate);
                     let send_at = play_at.checked_sub(lead).unwrap_or(now);
-                    if send_at > now {
+                    if send_at > now && !overlaps_silence {
                         wake = wake.min(send_at);
                         next_audio = Some(play_at);
                         break;
                     }
                     let frame = state.queue.pop_front().unwrap().data;
-                    // A frame whose play time has passed by more than one
-                    // frame is dropped, not sent late.
-                    if play_at + duration < now + DEVICE_OUTPUT_DELAY {
+                    if overlaps_silence || play_at + duration < now + DEVICE_OUTPUT_DELAY
+                    {
                         if trace() {
-                            eprintln!("{:.3} drop late frame rtp {rtp}", unix_now());
+                            let why = if overlaps_silence {
+                                "silence already sent"
+                            } else {
+                                "late"
+                            };
+                            eprintln!("{:.3} drop frame rtp {rtp}: {why}", unix_now());
                         }
                         continue;
                     }

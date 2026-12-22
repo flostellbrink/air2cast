@@ -167,6 +167,28 @@ impl Clock {
         }
     }
 
+    /// Each master heard, with its number of current samples, its offset
+    /// and the spread of its samples, for the debug log.
+    pub fn describe(&self) -> String {
+        let state = self.state.lock().unwrap();
+        state
+            .masters
+            .iter()
+            .map(|(id, m)| {
+                let offsets = m.samples.iter().map(|&(_, o)| o);
+                let spread =
+                    offsets.clone().max().unwrap_or(0) - offsets.min().unwrap_or(0);
+                format!(
+                    "{id:#018x}: {} samples, offset {:?} ns, spread {} us",
+                    m.samples.len(),
+                    m.offset(),
+                    spread / 1000
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     /// The master clock heard last and its number of current samples.
     pub fn status(&self) -> Option<(u64, usize)> {
         let state = self.state.lock().unwrap();

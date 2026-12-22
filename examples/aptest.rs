@@ -6,7 +6,8 @@
 //! is due at that moment.
 //!
 //! Options in the environment:
-//! - PTP_LEAD_MS: run a PTP master and play this long after the command.
+//! - PTP_LEAD_MS: play this long after the command (default 1000). The
+//!   test sender is always the PTP master.
 //! - PTP_SKEW_PPM: make the PTP master clock run this much fast.
 //! - AHEAD_S: send this far ahead of play (default 2).
 //! - PAUSE_AT: pause this many seconds after play.
@@ -303,13 +304,13 @@ fn main() {
     } else {
         wanted.min(frames.len())
     };
-    let ptp_lead: Option<f64> = std::env::var("PTP_LEAD_MS")
-        .ok()
-        .map(|ms| ms.parse::<f64>().unwrap() / 1000.0);
-    if ptp_lead.is_some() {
-        let host = addr.rsplit_once(':').unwrap().0.to_owned();
-        std::thread::spawn(move || ptp_master(&host));
-    }
+    // air2cast plays only at a PTP time, so the PTP master always runs.
+    let ptp_lead: Option<f64> = Some(
+        std::env::var("PTP_LEAD_MS")
+            .map_or(1.0, |ms| ms.parse::<f64>().unwrap() / 1000.0),
+    );
+    let host = addr.rsplit_once(':').unwrap().0.to_owned();
+    std::thread::spawn(move || ptp_master(&host));
 
     let t = Instant::now();
     let sock = TcpStream::connect(&addr).unwrap();

@@ -23,19 +23,19 @@ The binaries are in `target/dist`. The Linux binaries are fully static. The ARMv
 ## Run
 
 ```
-air2cast [--cast <name or id> [--name <AirPlay name>] [--port <port>]] [--no-ptp]
+air2cast [--cast <name or id> [--name <AirPlay name>] [--port <port>]]
 ```
 
 - With no arguments, air2cast offers every Cast device that has the audio-only Cast Streaming app. TVs and Android TV boxes do not have it and are skipped.
 - `--cast` offers only one Cast device, by its friendly name or ID.
 - `--name` sets the AirPlay speaker name for `--cast`.
 - `--port` sets the RTSP port for `--cast`. The default is 7000, or a free port when 7000 is in use.
-- `--no-ptp` does not open the PTP ports. Use it when the sender runs on the same computer, because the sender uses these ports.
+- air2cast plays each frame at the time that the sender sets, on the sender's PTP clock. It needs UDP ports 319 and 320 for that, and stops if it cannot open them. An AirPlay sender on the same Mac holds these ports, so run air2cast on another device. For tests on a Mac, `tools/container.sh` runs it in an OrbStack Linux container, which has its own ports.
 - `AIR2CAST_DEBUG=1` logs every RTSP request. `AIR2CAST_TRACE=1` also logs every frame sent.
 
 ## Install on Linux
 
-PTP uses UDP ports 319 and 320. Below port 1024, Linux needs the `CAP_NET_BIND_SERVICE` capability. This is the only capability that air2cast needs. Without it, playback starts a fixed time after the play command instead of at the sender's time, so it is not in sync with other speakers.
+PTP uses UDP ports 319 and 320. Below port 1024, Linux needs the `CAP_NET_BIND_SERVICE` capability. This is the only capability that air2cast needs.
 
 As a systemd service:
 

@@ -16,20 +16,18 @@ use air2cast::player::Player;
 use air2cast::shutdown;
 
 const USAGE: &str = "\
-usage: air2cast [--cast <name or id> [--name <AirPlay name>] [--port <port>]] [--no-ptp]
+usage: air2cast [--cast <name or id> [--name <AirPlay name>] [--port <port>]]
 
 Offers each Cast device on the network that can play audio (Chromecast
 Audio, Google Home, Nest speakers) as an AirPlay speaker with its name.
 --cast    offers only this Cast device, by friendly name or ID
 --name    the AirPlay speaker name for --cast (default: the Cast name)
---port    the RTSP port for --cast (default: 7000, or any free port)
---no-ptp  leaves UDP 319 and 320 free, for a sender on the same machine";
+--port    the RTSP port for --cast (default: 7000, or any free port)";
 
 struct Options {
     cast: Option<String>,
     name: Option<String>,
     port: Option<u16>,
-    no_ptp: bool,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -37,7 +35,6 @@ fn parse_args() -> Result<Options, String> {
         cast: None,
         name: None,
         port: None,
-        no_ptp: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -49,7 +46,6 @@ fn parse_args() -> Result<Options, String> {
                 options.port =
                     Some(value()?.parse().map_err(|_| "bad --port".to_owned())?)
             }
-            "--no-ptp" => options.no_ptp = true,
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
         }
@@ -256,18 +252,16 @@ fn main() -> ExitCode {
         std::process::exit(0);
     });
 
-    // A sender on the same machine needs the PTP ports itself.
-    let clock = if options.no_ptp {
-        None
-    } else {
-        match Clock::start() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                eprintln!(
-                    "PTP ports 319 and 320 are not available ({e}); timing will be approximate"
-                );
-                None
-            }
+    // Every frame plays at the sender's time, which only PTP gives.
+    let clock = match Clock::start() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!(
+                "cannot open the PTP ports 319 and 320: {e}. air2cast needs them to play at \
+                 the sender's time. On Linux, give it CAP_NET_BIND_SERVICE. On a Mac, no \
+                 AirPlay sender on the same Mac may run."
+            );
+            return ExitCode::FAILURE;
         }
     };
 

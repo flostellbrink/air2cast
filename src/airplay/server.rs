@@ -23,9 +23,6 @@ use crate::transcode::Transcoder;
 const PLIST: &str = "application/x-apple-binary-plist";
 const OCTETS: &str = "application/octet-stream";
 const BUFFER_SIZE: u64 = 8 << 20;
-/// Without a shared clock, playback starts this long after the play
-/// command, which covers the Cast path so the first frames are not late.
-const START_DELAY: Duration = Duration::from_millis(270);
 const PAIRING_PIN: &str = "3939";
 /// `audioFormat` bits for 48 kHz buffered formats: AAC-LC and ALAC.
 const AUDIO_FORMAT_48K: u64 = 0x80_0000 | 0x20_0000;
@@ -120,6 +117,9 @@ impl Server {
         log::info(&format!("connection from {peer}"));
         let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
         let result = self.serve_connection(&mut sock, id);
+        if let Err(e) = &result {
+            log::info(&format!("{peer} connection ended with an error: {e}"));
+        }
         let mut active = self.active.lock().unwrap();
         if active.as_ref().is_some_and(|(a, _)| *a == id) {
             *active = None;
@@ -230,7 +230,12 @@ impl Server {
                 if rate & 1 == 1 {
                     let rtp = body.get("rtpTime").and_then(Value::as_u64).unwrap_or(0);
                     let now = Instant::now();
-                    let at = self.anchor_time(&body).unwrap_or(now + START_DELAY);
+                    // Without the sender's clock there is no correct play
+                    // time, so nothing plays.
+                    let Some(at) = self.anchor_time(&body) else {
+                        log::info("play without a PTP time from the sender: not played");
+                        return ok();
+                    };
                     self.player.set_anchor(Some(Anchor {
                         rtp: rtp as u32,
                         at,
@@ -238,7 +243,7 @@ impl Server {
                     let lead = at
                         .checked_duration_since(now)
                         .map_or_else(|| format!("-{:?}", now - at), |d| format!("{d:?}"));
-                    log::info(&format!("play, first frame due in {lead}"));
+                    log::info(&format!("play, anchor {lead} from now"));
                 } else {
                     self.player.set_anchor(None);
                     log::info("pause");
@@ -308,6 +313,11 @@ impl Server {
             .unwrap_or(0);
         let timeline = body.get("networkTimeTimelineID").and_then(Value::as_u64);
         let at = clock.to_local(timeline, ptp::network_time_ns(secs, frac));
+        log::debug(&format!(
+            "anchor rtp {:?} at network time {secs}.{frac:016x} on timeline {timeline:?}; PTP {}",
+            body.get("rtpTime").and_then(Value::as_u64),
+            clock.describe()
+        ));
         if at.is_none() {
             log::info(&format!(
                 "no PTP time for timeline {timeline:?}, status {:?}",
@@ -472,13 +482,11 @@ impl Server {
             .spawn(move || {
                 let mut buf = [0u8; 2048];
                 while let Ok(n) = control.recv(&mut buf) {
-                    if let Some(sync) = parse_sync(&buf[..n]) {
-                        let at = clock
-                            .as_ref()
-                            .and_then(|c| {
-                                c.to_local(Some(sync.clock_id), sync.network_ns)
-                            })
-                            .unwrap_or_else(Instant::now);
+                    if let Some(sync) = parse_sync(&buf[..n])
+                        && let Some(at) = clock.as_ref().and_then(|c| {
+                            c.to_local(Some(sync.clock_id), sync.network_ns)
+                        })
+                    {
                         timing.lock().unwrap().set_anchor(sync.rtp, at);
                     }
                 }
@@ -527,7 +535,10 @@ impl Server {
                         };
                         let this = Encoding::from_ssrc(packet.ssrc);
                         if encoding != Some(this) {
-                            log::info(&format!("buffered audio encoding {this:?}"));
+                            log::info(&format!(
+                                "buffered audio encoding {this:?}, first frame rtp {}",
+                                packet.timestamp
+                            ));
                             encoding = Some(this);
                             if let Some(rate) = this.sample_rate()
                                 && let Err(e) = player.start(Format::aac(rate))
@@ -553,7 +564,18 @@ impl Server {
                                     packet.payload,
                                 );
                             }
-                            _ => {}
+                            other => {
+                                let head: String = packet.payload[..packet.payload.len().min(16)]
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect();
+                                log::debug(&format!(
+                                    "dropped {other:?} packet seq {} ts {} {} bytes {head}",
+                                    packet.seq,
+                                    packet.timestamp,
+                                    packet.payload.len()
+                                ));
+                            }
                         }
                     }
                 }
