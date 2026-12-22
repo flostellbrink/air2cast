@@ -102,7 +102,9 @@ impl Session {
 
     fn send_frame(&mut self, play_at: Instant, frame: &[u8], silent: bool) {
         for packet in self.sender.frame(self.rtp_at(play_at), frame) {
-            let _ = self.sock.send(&packet);
+            if !test_drop() {
+                let _ = self.sock.send(&packet);
+            }
         }
         self.filled_until = Some(play_at + self.frame_duration());
         self.silent = silent;
@@ -124,6 +126,29 @@ impl Session {
         };
         self.next_sr = now + interval;
     }
+}
+
+/// For loss tests: AIR2CAST_DROP_PERCENT drops that share of the first
+/// transmissions of audio packets at random. Retransmissions are not dropped.
+fn test_drop() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PERCENT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    static STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let percent = *PERCENT.get_or_init(|| {
+        std::env::var("AIR2CAST_DROP_PERCENT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(0.0)
+    });
+    if percent <= 0.0 {
+        return false;
+    }
+    let mut x = STATE.load(Ordering::Relaxed);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    STATE.store(x, Ordering::Relaxed);
+    ((x % 10_000) as f64) < percent * 100.0
 }
 
 fn trace() -> bool {
