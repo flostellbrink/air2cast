@@ -44,7 +44,12 @@ pub enum Event {
 }
 
 const RECONNECT_FIRST: Duration = Duration::from_millis(500);
-const RECONNECT_MAX: Duration = Duration::from_secs(10);
+/// After a reboot the device is back in about 25 s. A longer gap between
+/// attempts would delay the restart of playback by up to that gap.
+const RECONNECT_MAX: Duration = Duration::from_secs(2);
+const SERVICE_RETRY: Duration = Duration::from_millis(500);
+/// 30 s of fast retries, longer than the Cast service takes to start.
+const MAX_FAST_RETRIES: u32 = 60;
 
 #[derive(Default)]
 struct State {
@@ -66,6 +71,13 @@ pub struct Device {
     conn: Arc<Mutex<Option<Connection>>>,
     state: Arc<(Mutex<State>, Condvar)>,
     next_id: Arc<Mutex<u64>>,
+}
+
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
 }
 
 fn first_request_id() -> u64 {
@@ -146,13 +158,42 @@ impl Device {
             }
             self.mark_disconnected(events);
             let mut delay = RECONNECT_FIRST;
+            // A refused or reset connection means that the device is at this
+            // address and its Cast service is still starting, as during the
+            // last seconds of a reboot. Then the same address is tried again
+            // soon, without a search.
+            let mut starting: Option<SocketAddr> = None;
+            // Another host can refuse at the old address after an address
+            // change, so fast retries stop after a while.
+            let mut fast_retries = 0;
             while messages.is_none() {
-                std::thread::sleep(delay);
+                std::thread::sleep(if starting.is_some() {
+                    SERVICE_RETRY
+                } else {
+                    delay
+                });
                 delay = (delay * 2).min(RECONNECT_MAX);
-                let Some(addr) = resolve() else { continue };
-                let Ok((conn, rx)) = Connection::connect(addr, Duration::from_secs(3))
-                else {
+                let Some(addr) = starting.take().or_else(&resolve) else {
+                    eprintln!("{:.3} Cast device not found", unix_now());
                     continue;
+                };
+                let (conn, rx) = match Connection::connect(addr, Duration::from_secs(3)) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("{:.3} cannot connect to {addr}: {e}", unix_now());
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::UnexpectedEof
+                        ) && fast_retries < MAX_FAST_RETRIES
+                        {
+                            fast_retries += 1;
+                            starting = Some(addr);
+                        }
+                        continue;
+                    }
                 };
                 *self.conn.lock().unwrap() = Some(conn);
                 self.state.0.lock().unwrap().closed = false;

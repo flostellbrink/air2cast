@@ -17,6 +17,10 @@ pub const NS_WEBRTC: &str = "urn:x-cast:com.google.cast.webrtc";
 pub const NS_MEDIA: &str = "urn:x-cast:com.google.cast.media";
 
 const MAX_MESSAGE: usize = 65536;
+const SENDER: &str = "sender-0";
+const RECEIVER: &str = "receiver-0";
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+const DEAD_AFTER: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -108,11 +112,36 @@ impl Shared {
     fn read_messages(&self, tx: &mpsc::Sender<Message>) -> io::Result<()> {
         let mut chunk = vec![0u8; 16384];
         let mut plain = Vec::new();
+        // A device that loses power sends no close, so silence is the only
+        // sign. A PING after a quiet interval asks for an answer.
+        self.sock.set_read_timeout(Some(PING_INTERVAL))?;
+        let mut last_heard = Instant::now();
         loop {
-            let n = (&self.sock).read(&mut chunk)?;
+            let n = match (&self.sock).read(&mut chunk) {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if last_heard.elapsed() > DEAD_AFTER {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "no answer from the device",
+                        ));
+                    }
+                    let ping =
+                        encode(SENDER, RECEIVER, NS_HEARTBEAT, r#"{"type":"PING"}"#);
+                    self.write(&ping)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if n == 0 {
                 return Ok(());
             }
+            last_heard = Instant::now();
             {
                 let mut tls = self.tls.lock().unwrap();
                 let mut input = &chunk[..n];

@@ -47,6 +47,7 @@ const MAX_SESSION_AGE: Duration = Duration::from_secs(1800);
 /// The most that the start of a new session may move the sender's timeline.
 /// A start after an idle stop needs up to about 1 s.
 const MAX_START_SHIFT: Duration = Duration::from_millis(1500);
+const RESTART_ATTEMPTS: u32 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Format {
@@ -394,13 +395,9 @@ impl Player {
         if mute {
             let _ = self.device.set_muted(true);
         }
-        if let Some(format) = restart {
+        if restart.is_some() {
             let player = self.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = player.start(format) {
-                    eprintln!("cannot restart the Cast session: {e}");
-                }
-            });
+            std::thread::spawn(move || player.restart());
         }
     }
 
@@ -474,14 +471,31 @@ impl Player {
     /// The Cast connection is back. Starts a new session if a sender
     /// still streams.
     pub fn on_connected(&self) {
-        let wanted = self.state.0.lock().unwrap().wanted;
-        if let Some(format) = wanted {
-            let player = self.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = player.start(format) {
+        let player = self.clone();
+        std::thread::spawn(move || player.restart());
+    }
+
+    /// Starts the session again while a sender still streams. Right after
+    /// a reboot the device answers a launch with NOT_FOUND for some seconds,
+    /// so this tries again each second for up to a minute.
+    fn restart(&self) {
+        for attempt in 0..RESTART_ATTEMPTS {
+            let Some(format) = self.state.0.lock().unwrap().wanted else {
+                return;
+            };
+            match self.start(format) {
+                Ok(()) => {
+                    eprintln!("{:.3} Cast session started again", unix_now());
+                    return;
+                }
+                Err(e) if attempt + 1 == RESTART_ATTEMPTS => {
                     eprintln!("cannot restart the Cast session: {e}");
                 }
-            });
+                Err(e) => {
+                    eprintln!("{:.3} Cast session start failed: {e}", unix_now());
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
         }
     }
 
@@ -619,7 +633,11 @@ impl Player {
                         && play_at < earliest
                         && earliest - play_at <= MAX_START_SHIFT
                     {
-                        eprintln!("start delayed by {:?}", earliest - play_at);
+                        eprintln!(
+                            "{:.3} start delayed by {:?}",
+                            unix_now(),
+                            earliest - play_at
+                        );
                         anchor.at += earliest - play_at;
                         state.anchor = Some(anchor);
                         play_at = earliest;

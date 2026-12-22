@@ -75,6 +75,13 @@ fn find_cast_device(wanted: Option<&str>) -> Instance {
     }
 }
 
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
 fn bind(port: Option<u16>) -> std::io::Result<TcpListener> {
     match port {
         Some(port) => TcpListener::bind(("0.0.0.0", port)),
@@ -101,17 +108,23 @@ fn main() -> ExitCode {
         cast.addr, cast.port
     );
 
-    let found = Mutex::new(Some(SocketAddr::new(cast.addr, cast.port)));
+    // Attempts alternate between the last known address, which is fast and
+    // almost always right, and mDNS, which finds a new address.
+    let known = Mutex::new((SocketAddr::new(cast.addr, cast.port), false));
     let id = cast_id.clone();
     let resolve = move || {
-        if let Some(addr) = found.lock().unwrap().take() {
-            return Some(addr);
+        let mut known = known.lock().unwrap();
+        known.1 = !known.1;
+        if known.1 {
+            return Some(known.0);
         }
-        mdns::find("_googlecast._tcp", Duration::from_secs(3), |i| {
+        let found = mdns::find("_googlecast._tcp", Duration::from_secs(3), |i| {
             i.txt.get_str("id") == Some(id.as_str())
         })
         .ok()?
-        .map(|i| SocketAddr::new(i.addr, i.port))
+        .map(|i| SocketAddr::new(i.addr, i.port))?;
+        known.0 = found;
+        Some(found)
     };
     let (device, events) = match Device::connect(resolve) {
         Ok(d) => d,
@@ -208,11 +221,11 @@ fn main() -> ExitCode {
                     }
                 }
                 Event::Disconnected => {
-                    eprintln!("Cast connection lost, reconnecting");
+                    eprintln!("{:.3} Cast connection lost, reconnecting", unix_now());
                     player.on_disconnected();
                 }
                 Event::Connected => {
-                    eprintln!("Cast connection restored");
+                    eprintln!("{:.3} Cast connection restored", unix_now());
                     player.on_connected();
                 }
                 Event::Volume { .. } => {}
