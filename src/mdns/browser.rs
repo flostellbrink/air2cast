@@ -19,6 +19,7 @@ use super::net::{self, Iface, MAX_PACKET};
 const FIRST_INTERVAL: Duration = Duration::from_millis(333);
 const INTERVAL_STEP: u32 = 3;
 const MAX_INTERVAL: Duration = Duration::from_secs(60);
+const FIND_INTERVAL: Duration = Duration::from_secs(1);
 const RESOLVE_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a record survives a goodbye or a cache flush (RFC 6762 sections 10.1 and 10.2).
 const GRACE: Duration = Duration::from_secs(1);
@@ -54,6 +55,11 @@ pub struct Browser {
 impl Browser {
     /// `service_type` is for example `_googlecast._tcp`.
     pub fn start(service_type: &str) -> io::Result<Self> {
+        Self::start_with(service_type, MAX_INTERVAL)
+    }
+
+    /// Like [`Browser::start`], with queries at most `max_interval` apart.
+    fn start_with(service_type: &str, max_interval: Duration) -> io::Result<Self> {
         let service = Name::parse(
             service_type
                 .trim_end_matches('.')
@@ -72,6 +78,7 @@ impl Browser {
             events: tx,
             next_query: now,
             interval: FIRST_INTERVAL,
+            max_interval,
             next_resolve: now,
             next_poll: now,
         };
@@ -103,13 +110,14 @@ impl Drop for Browser {
 }
 
 /// Returns the first instance of `service_type` that `matches` accepts, as
-/// soon as it is resolved, or `None` after `timeout`.
+/// soon as it is resolved, or `None` after `timeout`. It queries at least
+/// once a second, because Wi-Fi devices miss multicast queries often.
 pub fn find(
     service_type: &str,
     timeout: Duration,
     mut matches: impl FnMut(&Instance) -> bool,
 ) -> io::Result<Option<Instance>> {
-    let browser = Browser::start(service_type)?;
+    let browser = Browser::start_with(service_type, FIND_INTERVAL)?;
     let deadline = Instant::now() + timeout;
     while let Ok(event) = browser
         .events
@@ -177,6 +185,7 @@ struct Worker {
     events: Sender<Event>,
     next_query: Instant,
     interval: Duration,
+    max_interval: Duration,
     next_resolve: Instant,
     next_poll: Instant,
 }
@@ -387,7 +396,7 @@ impl Worker {
                 unicast: false,
             });
             self.next_query = now + self.interval;
-            self.interval = (self.interval * INTERVAL_STEP).min(MAX_INTERVAL);
+            self.interval = (self.interval * INTERVAL_STEP).min(self.max_interval);
         }
         if now >= self.next_resolve {
             let missing = self.missing();
@@ -469,6 +478,7 @@ mod tests {
             events: tx,
             next_query: now,
             interval: FIRST_INTERVAL,
+            max_interval: MAX_INTERVAL,
             next_resolve: now,
             next_poll: now,
         };
