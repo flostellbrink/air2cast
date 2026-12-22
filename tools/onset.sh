@@ -21,6 +21,7 @@ wait $rec_pid
 rec=$(awk '/first_sample_unix/{print $2}' "$tmp/rec.txt")
 eff=$(awk '/effective_rate/{print $2}' "$tmp/rec.txt")
 "$bin/levels" 48000 "${FREQ:-1000}" 5 < "$tmp/rec.raw" | awk -v rec="$rec" -v eff="$eff" -v p="$play" '
+  BEGIN { peak = -1000 }
   { d = rec + $1 * 48000 / eff - p; if (d < -0.5) next; n++; t[n] = d; v[n] = $2; if ($2 > peak) peak = $2 }
   END {
     if (n == 0) { print "no samples after play"; exit }

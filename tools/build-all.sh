@@ -24,13 +24,15 @@ if [ ! -x "$zig_dir/zig" ]; then
   rm "$archive"
 fi
 
-# Rust target, Zig target and CPU for each Linux build. The ARMv6 build runs
-# on every Raspberry Pi, the ARMv7 and AArch64 builds on newer ones.
-linux_targets=(
-  "aarch64-unknown-linux-musl aarch64-linux-musl generic"
-  "armv7-unknown-linux-musleabihf arm-linux-musleabihf generic+v7a"
-  "arm-unknown-linux-musleabihf arm-linux-musleabihf arm1176jzf_s"
-  "x86_64-unknown-linux-musl x86_64-linux-musl x86_64"
+# Rust target, Zig target, CPU and linker for each build that Zig compiles.
+# The ARMv6 build runs on every Raspberry Pi, the ARMv7 and AArch64 builds
+# on newer ones. Windows links with Zig and its MinGW libraries.
+zig_targets=(
+  "aarch64-unknown-linux-musl aarch64-linux-musl generic rust-lld"
+  "armv7-unknown-linux-musleabihf arm-linux-musleabihf generic+v7a rust-lld"
+  "arm-unknown-linux-musleabihf arm-linux-musleabihf arm1176jzf_s rust-lld"
+  "x86_64-unknown-linux-musl x86_64-linux-musl x86_64 rust-lld"
+  "x86_64-pc-windows-gnu x86_64-windows-gnu x86_64 zig"
 )
 mac_targets=(aarch64-apple-darwin x86_64-apple-darwin)
 
@@ -39,24 +41,38 @@ mkdir -p "$dist" "$tools/cc"
 ar="$tools/cc/ar"
 printf '#!/bin/sh\nexec "%s" ar "$@"\n' "$zig_dir/zig" > "$ar"
 chmod +x "$ar"
-for entry in "${linux_targets[@]}"; do
-  read -r target zig_target cpu <<< "$entry"
+# rustc runs this dlltool for windows-sys.
+dlltool="$tools/cc/x86_64-w64-mingw32-dlltool"
+printf '#!/bin/sh\nexec "%s" dlltool "$@"\n' "$zig_dir/zig" > "$dlltool"
+chmod +x "$dlltool"
+for entry in "${zig_targets[@]}"; do
+  read -r target zig_target cpu linker <<< "$entry"
   cc="$tools/cc/$target-cc"
   # cc-rs adds --target with the Rust triple, which Zig does not accept.
+  # On Windows, Rust asks for libgcc and the MinGW runtime; Zig links its
+  # own instead.
   cat > "$cc" <<EOF
 #!/bin/sh
 for arg; do
   shift
-  case "\$arg" in --target=*) ;; *) set -- "\$@" "\$arg" ;; esac
+  case "\$arg" in
+    --target=*|-lgcc|-lgcc_s|-lmsvcrt|-lmingwex|-lmingw32|-l:libpthread.a) ;;
+    -Wl,--disable-auto-image-base) ;;
+    -lgcc_eh) set -- "\$@" -lunwind ;;
+    *) set -- "\$@" "\$arg" ;;
+  esac
 done
 exec "$zig_dir/zig" cc -target $zig_target -mcpu=$cpu "\$@"
 EOF
   chmod +x "$cc"
+  [ "$linker" = zig ] && linker="$cc"
   var=$(echo "$target" | tr 'a-z-' 'A-Z_')
-  env "CC_${target//-/_}=$cc" "AR_${target//-/_}=$ar" \
-    "CARGO_TARGET_${var}_LINKER=rust-lld" \
+  env "PATH=$tools/cc:$PATH" "CC_${target//-/_}=$cc" "AR_${target//-/_}=$ar" \
+    "CARGO_TARGET_${var}_LINKER=$linker" \
     cargo build --manifest-path "$root/Cargo.toml" -q --release --bin air2cast --target "$target"
-  cp "$root/target/$target/release/air2cast" "$dist/air2cast-$target"
+  exe=air2cast
+  case "$target" in *windows*) exe=air2cast.exe ;; esac
+  cp "$root/target/$target/release/$exe" "$dist/${exe/air2cast/air2cast-$target}"
 done
 for target in "${mac_targets[@]}"; do
   cargo build --manifest-path "$root/Cargo.toml" -q --release --bin air2cast --target "$target"
