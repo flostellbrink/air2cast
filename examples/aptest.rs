@@ -15,6 +15,7 @@
 //! - RESUME_TS_JUMP: add this to the timestamps after the resume, like a
 //!   track switch in Music.
 //! - STOP_AFTER_S: tear down this many seconds after the last play.
+//! - LOOP: repeat the file for as long as <seconds> needs.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -193,7 +194,13 @@ fn main() {
     let rate: u32 = args.next().expect(usage).parse().unwrap();
     let secs: f64 = args.next().expect(usage).parse().unwrap();
     let frames = adts_frames(&std::fs::read(file).unwrap());
-    let frame_count = ((secs * f64::from(rate) / 1024.0) as usize).min(frames.len());
+    let looped = std::env::var_os("LOOP").is_some();
+    let wanted = (secs * f64::from(rate) / 1024.0) as usize;
+    let frame_count = if looped {
+        wanted
+    } else {
+        wanted.min(frames.len())
+    };
     let ptp_lead: Option<f64> = std::env::var("PTP_LEAD_MS")
         .ok()
         .map(|ms| ms.parse::<f64>().unwrap() / 1000.0);
@@ -333,7 +340,8 @@ fn main() {
             && ((buffered - stream_start) as f64) * frame_duration < ahead
         {
             let ts = ts_base.wrapping_add(buffered as u32 * 1024);
-            data.write_all(&packet(seq, ts, &frames[buffered])).unwrap();
+            let frame = &frames[buffered % frames.len()];
+            data.write_all(&packet(seq, ts, frame)).unwrap();
             seq += 1;
             buffered += 1;
         }
@@ -397,7 +405,8 @@ fn main() {
             }
             if buffered < frame_count && Instant::now() < end {
                 let ts = ts_base.wrapping_add(buffered as u32 * 1024);
-                data.write_all(&packet(seq, ts, &frames[buffered])).unwrap();
+                let frame = &frames[buffered % frames.len()];
+                data.write_all(&packet(seq, ts, frame)).unwrap();
                 seq += 1;
                 buffered += 1;
             }
