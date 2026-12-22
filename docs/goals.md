@@ -177,6 +177,8 @@ Measured on the Chromecast Audio, firmware CrKey 1.56 (Chrome 90), over Wi-Fi.
 - Two AirPlay senders (test sender): the second sender's audio replaces the first one at once. air2cast closes the first sender's connection in the same millisecond.
 - An AirPlay sender that starts while another Cast app runs takes the device: first sound 306 ms after the play command.
 - Repeat OFFERs to the running mirroring app with no audio flowing: each ANSWER in 30 ms to 45 ms. A restart during playback got no ANSWER twice in 5 s; that case is not explained.
+- Wi-Fi loss in long sessions comes as bursts of 3 to 4 whole frames, 1 s to 6 s apart. Retransmission repairs them: in the trace, no dropout matches a loss report.
+- When the test sender repeats its file, the encoder padding at the end and the priming at the start give a gap of about 30 ms at each repeat. Long-run tests do not count it.
 - 1 hour of continuous 18 kHz tone through air2cast: 0 of 719,853 windows of 5 ms with a dip. Memory 3.4 MB to 3.7 MB with no increase, CPU 0.5% on an M-series Mac (26.8 s of CPU time in the hour).
 - Release builds: 1.6 MB to 2.3 MB for each of 8 targets. Linux builds are fully static. As a normal user on Linux, only the PTP ports fail; `CAP_NET_BIND_SERVICE` alone fixes this.
 - End to end with the test sender (`aptest`), buffered AAC at 44.1 kHz: pairing 9 ms, setup including the Cast session 56 ms, each beep 317.8 ms after its due time, spread 0.1 ms. 270 ms of this is the fixed start delay of the first version. Over 9 sessions the delay was 290.8 ms to 317.6 ms, most within ±5 ms of 313 ms. Idle time before a session does not change it.

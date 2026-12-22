@@ -161,6 +161,13 @@ fn trace() -> bool {
     *TRACE.get_or_init(|| std::env::var_os("AIR2CAST_TRACE").is_some())
 }
 
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
 fn ntp_now() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -500,7 +507,11 @@ impl Player {
             {
                 if let Rtcp::Feedback(feedback) = rtcp {
                     if trace() && !feedback.nacks.is_empty() {
-                        eprintln!("receiver reports lost {:?}", feedback.nacks);
+                        eprintln!(
+                            "{:.3} receiver reports lost {:?}",
+                            unix_now(),
+                            feedback.nacks
+                        );
                     }
                     for packet in session.sender.on_feedback(&feedback) {
                         let _ = session.sock.send(&packet);
@@ -590,7 +601,7 @@ impl Player {
                     let frame = state.queue.pop_front().unwrap().data;
                     if play_at + FRAME_DURATION_SLACK < now + DEVICE_OUTPUT_DELAY {
                         if trace() {
-                            eprintln!("drop late frame rtp {rtp}");
+                            eprintln!("{:.3} drop late frame rtp {rtp}", unix_now());
                         }
                         continue;
                     }
@@ -598,7 +609,8 @@ impl Player {
                     let cast_rtp = session.rtp_at(play_at);
                     if trace() {
                         eprintln!(
-                            "send rtp {rtp} cast {cast_rtp} late {:?} bytes {}",
+                            "{:.3} send rtp {rtp} cast {cast_rtp} late {:?} bytes {}",
+                            unix_now(),
                             now.checked_duration_since(send_at),
                             frame.len()
                         );
