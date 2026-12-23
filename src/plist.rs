@@ -71,6 +71,17 @@ impl Value {
         }
     }
 
+    /// The 64 bits of an integer, read as unsigned. Senders write unsigned
+    /// 64-bit values, such as time fractions and clock IDs, as eight-byte
+    /// integers, which the format defines as signed.
+    pub fn as_u64_bits(&self) -> Option<u64> {
+        match *self {
+            Value::Int(i) => Some(i as u64),
+            Value::UInt(u) => Some(u),
+            _ => None,
+        }
+    }
+
     pub fn as_f64(&self) -> Option<f64> {
         match *self {
             Value::Real(r) => Some(r),
@@ -598,6 +609,15 @@ mod tests {
         out.extend_from_slice(&0u64.to_be_bytes());
         out.extend_from_slice(&table.to_be_bytes());
         out
+    }
+
+    #[test]
+    fn eight_byte_integers_keep_their_bits() {
+        let frac = 9_595_239_950_631_043_072u64;
+        let value = int(&frac.to_be_bytes()).unwrap();
+        assert_eq!(value.as_u64(), None);
+        assert_eq!(value.as_u64_bits(), Some(frac));
+        assert_eq!(Value::UInt(frac).as_u64_bits(), Some(frac));
     }
 
     fn nested(depth: usize) -> Value {

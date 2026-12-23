@@ -309,9 +309,11 @@ impl Server {
         let secs = body.get("networkTimeSecs").and_then(Value::as_u64)?;
         let frac = body
             .get("networkTimeFrac")
-            .and_then(Value::as_u64)
+            .and_then(Value::as_u64_bits)
             .unwrap_or(0);
-        let timeline = body.get("networkTimeTimelineID").and_then(Value::as_u64);
+        let timeline = body
+            .get("networkTimeTimelineID")
+            .and_then(Value::as_u64_bits);
         let at = clock.to_local(timeline, ptp::network_time_ns(secs, frac));
         log::debug(&format!(
             "anchor rtp {:?} at network time {secs}.{frac:016x} on timeline {timeline:?}; PTP {}",
