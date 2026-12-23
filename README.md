@@ -71,4 +71,4 @@ air2cast must receive:
 ## Limits
 
 - Sync with other AirPlay speakers: the Chromecast Audio adds a random offset of up to about 25 ms to each session, and its clock drifts about 6 ppm (23 ms per hour). air2cast passes AAC through unchanged, so it cannot correct either. See [docs/goals.md](docs/goals.md).
-- Not tested with an iPhone yet. The Music app on macOS works.
+- A frame that arrives too late to play at the sender's time is dropped. The sender starts a new track 300 ms after it sends the new anchor, so an anchor that arrives late costs the first frames of that track.
