@@ -1,0 +1,6 @@
+services:
+  air2cast:
+    image: ghcr.io/flostellbrink/air2cast:latest
+    # mDNS and PTP need the host network.
+    network_mode: host
+    restart: unless-stopped

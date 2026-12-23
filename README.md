@@ -51,6 +51,21 @@ To run it by hand as a normal user instead:
 sudo setcap cap_net_bind_service=+ep /usr/local/bin/air2cast
 ```
 
+## Run with Docker
+
+Each release has an image at `ghcr.io/flostellbrink/air2cast` for amd64, arm64, ARMv7 and ARMv6. Use this compose file, for example as a Portainer stack:
+
+```yaml
+services:
+  air2cast:
+    image: ghcr.io/flostellbrink/air2cast:latest
+    network_mode: host
+    restart: unless-stopped
+```
+
+- The container needs the host network for mDNS and PTP, so it works only on a Linux host. Docker Desktop on macOS and Windows does not give it the local network.
+- No other AirPlay receiver on the host can use the PTP ports 319 and 320 (for example shairport-sync with nqptp).
+
 ## Network
 
 air2cast must receive:
