@@ -18,6 +18,12 @@ const TWO_STEP: u16 = 0x0200;
 /// better minimum-delay sample, a shorter one follows clock drift faster.
 const WINDOW: Duration = Duration::from_secs(8);
 const MAX_PENDING: usize = 64;
+/// When this many samples in a row are below the older samples by more than
+/// STEP_NS, the master clock stepped back and the older samples are dropped.
+/// A sender steps its clock when it joins the time of another master. Wi-Fi
+/// delays single samples by up to about 300 ms.
+const STEP_SAMPLES: usize = 6;
+const STEP_NS: i128 = 500_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Message {
@@ -75,6 +81,18 @@ impl Master {
         let oldest = local - WINDOW.as_nanos() as i128;
         while self.samples.front().is_some_and(|&(t, _)| t < oldest) {
             self.samples.pop_front();
+        }
+        let older = self.samples.len().saturating_sub(STEP_SAMPLES);
+        if older == 0 {
+            return;
+        }
+        let max = |it: &mut dyn Iterator<Item = &(i128, i128)>| it.map(|&(_, o)| o).max();
+        let older_max = max(&mut self.samples.iter().take(older));
+        let recent_max = max(&mut self.samples.iter().skip(older));
+        if let (Some(a), Some(b)) = (older_max, recent_max)
+            && a - b > STEP_NS
+        {
+            self.samples.drain(..older);
         }
     }
 
@@ -263,6 +281,36 @@ mod tests {
         assert_eq!(offset, master_start - 100_000);
         let at = clock.to_local(None, master_start + 2_000_000_000).unwrap();
         assert_eq!(at - clock.base, Duration::from_nanos(2_000_100_000));
+    }
+
+    #[test]
+    fn follows_a_master_clock_that_steps_back() {
+        let mut master = Master::default();
+        let before = 30_515_172_442_589i128;
+        let after = before - 15_780_000_000;
+        for i in 0..20 {
+            let local = i * 125_000_000;
+            master.add_sample(local, local + before);
+        }
+        for i in 20..25 {
+            let local = i * 125_000_000;
+            master.add_sample(local, local + after - 30_000_000);
+        }
+        assert_eq!(master.offset(), Some(before));
+        master.add_sample(25 * 125_000_000, 25 * 125_000_000 + after);
+        assert_eq!(master.offset(), Some(after));
+    }
+
+    #[test]
+    fn keeps_the_offset_through_delayed_samples() {
+        let mut master = Master::default();
+        let offset = 1_000_000_000_000i128;
+        for i in 0..20 {
+            let local = i * 125_000_000;
+            let delay = if i >= 10 { 300_000_000 } else { 0 };
+            master.add_sample(local, local + offset - delay);
+        }
+        assert_eq!(master.offset(), Some(offset));
     }
 
     #[test]
