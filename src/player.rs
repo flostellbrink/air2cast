@@ -28,6 +28,10 @@ const DEVICE_OUTPUT_DELAY: Duration = Duration::from_millis(135);
 /// Frames go out this long before the device needs them. With 30 ms, a
 /// late frame sometimes made the device add about 100 ms of delay.
 const SEND_MARGIN: Duration = Duration::from_millis(150);
+/// The send margin of silence after a flush or a new stream, until the next
+/// anchor. The sender's new audio starts 300 ms after that anchor, so the
+/// usual margin would send silence where the first new frames belong.
+const START_SILENCE_MARGIN: Duration = Duration::from_millis(40);
 const SR_INTERVAL: Duration = Duration::from_millis(500);
 /// Fast sender reports at the start of a session, so the device sees an
 /// on-time report before the first frame (Wi-Fi power save can delay one).
@@ -248,6 +252,8 @@ struct State {
     /// The last flush. Frames that it covers can still arrive after it.
     rejected: Option<Flush>,
     anchor: Option<Anchor>,
+    /// True from a flush or a new stream until the next anchor.
+    awaiting_start: bool,
     paused_since: Option<Instant>,
     shutdown: bool,
 }
@@ -340,6 +346,7 @@ impl Player {
         state.queue.clear();
         state.rejected = None;
         state.anchor = None;
+        state.awaiting_start = true;
         cvar.notify_all();
         state.stream
     }
@@ -382,6 +389,9 @@ impl Player {
             state.session = None;
         }
         state.anchor = anchor;
+        if anchor.is_some() {
+            state.awaiting_start = false;
+        }
         state.paused_since = anchor.is_none().then(Instant::now);
         let restart = match (anchor, &state.session, state.wanted) {
             (Some(_), None, Some(format)) => Some(format),
@@ -434,6 +444,7 @@ impl Player {
             }
             None => state.queue.clear(),
         }
+        state.awaiting_start = true;
         let mute = self.silence_in_flight(&mut state);
         cvar.notify_all();
         drop(state);
@@ -645,13 +656,18 @@ impl Player {
                     state.heard_until = session.filled_until;
                 }
             }
+            let silence_lead = if state.awaiting_start {
+                Session::total_delay() + START_SILENCE_MARGIN
+            } else {
+                lead
+            };
             if let Some(session) = state.session.as_mut() {
                 while let Some(filled) = session.filled_until {
                     if next_audio.is_some_and(|at| at < filled + session.frame_duration())
                     {
                         break;
                     }
-                    let send_at = filled.checked_sub(lead).unwrap_or(now);
+                    let send_at = filled.checked_sub(silence_lead).unwrap_or(now);
                     if send_at > now {
                         wake = wake.min(send_at);
                         break;
