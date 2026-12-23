@@ -1,7 +1,7 @@
 #!/bin/bash
 # usage: build-all.sh
 # Builds static release binaries for each target into target/dist. Runs on a
-# Mac. Needs the Rust targets below (rustup target add ...). Downloads a
+# Mac. rust-toolchain.toml pins Rust with these targets. Downloads a
 # pinned Zig into target/tools on first use; Zig compiles the C code of ring
 # for Linux. Linux binaries link with rust-lld against the musl that Rust
 # ships, so they are fully static.
