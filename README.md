@@ -68,7 +68,12 @@ air2cast must receive:
 - On pause, air2cast mutes the audio that the Chromecast has already received. After 10 minutes of pause it ends the Cast session, so other apps can use the Chromecast.
 - When the Chromecast is not available, air2cast keeps running and connects when it is available again.
 
-## Limits
+## Known gaps
 
-- Sync with other AirPlay speakers: the Chromecast Audio adds a random offset of up to about 25 ms to each session, and its clock drifts about 6 ppm (23 ms per hour). air2cast passes AAC through unchanged, so it cannot correct either. See [docs/goals.md](docs/goals.md).
+- Sync with native AirPlay speakers: in a group, a small offset between air2cast and native speakers can be heard. The sender gives every speaker the same play time, and air2cast follows it, but the Chromecast output is not exact:
+  - The Chromecast Audio adds a random offset of 0 ms to about 25 ms to each Cast session and does not report it. air2cast aims at the middle, so a session can be up to about 12 ms early or late.
+  - Its clock drifts about 6 ppm (23 ms per hour). air2cast starts a new Cast session at a pause or track change after 30 minutes, which keeps the drift below about 11 ms.
+  - The output delay that air2cast removes (135 ms) is measured on one Chromecast Audio. Google Home and Nest speakers are not measured.
+  - air2cast passes AAC through unchanged, so it cannot correct the offset or the drift. A correction needs a measurement of the output, for example with a microphone. See [docs/goals.md](docs/goals.md).
 - A frame that arrives too late to play at the sender's time is dropped. The sender starts a new track 300 ms after it sends the new anchor, so an anchor that arrives late costs the first frames of that track.
+- After 10 minutes of pause, air2cast should end the Cast session. This stop can come late, at the next play, and then cancel the first Cast start of that play. air2cast starts again at once, so the speaker can miss about the first 0.1 s.
