@@ -1,6 +1,6 @@
 # air2cast goals
 
-air2cast is an AirPlay receiver that plays to one Chromecast Audio. It replaces AirCast.
+air2cast is an AirPlay receiver that plays to Cast devices. It replaces AirCast. The measurements use a Chromecast Audio.
 
 Each goal has a target value and a test. A goal is met only when its test passes on the test rig. Protocol and design choices are not goals: measurements decide them (see [Hypotheses](#hypotheses)).
 
@@ -8,10 +8,10 @@ Each goal has a target value and a test. A goal is met only when its test passes
 
 - Senders: iPhone and Mac, current and previous major OS release.
 - Receiver protocol: AirPlay 2. AirPlay 1 is out of scope.
-- Output: one Chromecast Audio, selected by name or ID.
+- Output: each Cast device that can play audio, as its own AirPlay speaker, or one device selected by name or ID.
 - Platforms: Raspberry Pi first. Then macOS, Windows and Linux on all common architectures.
 - License: MIT. Do not copy GPL code or unlicensed code. The only third-party data is the FairPlay setup replies from shairport-sync (MIT, notice kept), because Apple senders need an authentication type (see H9).
-- Out of scope: other Cast devices, Cast groups, video, AirPlay screen mirroring.
+- Out of scope: Cast groups, video, AirPlay screen mirroring.
 
 ## Definitions
 
@@ -132,6 +132,8 @@ Status:
 - H9: false. Music on macOS 27 refuses a receiver without an authentication type ("No supported authentication types"). Bit 51 leads to an MFi signature check, and bit 23 to `/auth-setup` (MFi). Bit 14 with FairPlay setup works: the fixed replies complete the handshake.
 - H13: true for Music on macOS 27. A Cast volume change made elsewhere moves the Music slider for air2cast within 135 ms of the start of the change, including about 80 ms for the test connection. A Music volume change sets the Cast level (30 gives 0.30). There is no feedback loop, and the Mac system volume does not change.
 - H10, H11 (Music on macOS 27): a buffered stream (type 103) with AAC-LC at 48 kHz (`audioFormat` 0x800000). SETUP has no `sr` key. The sender's own log shows `audioLatencyMs 0`. Mac system audio (macOS 27): a realtime stream (type 96), ALAC at 44.1 kHz in packets of 352 frames over UDP, encrypted like buffered audio. A timing packet (0xD7, 28 bytes) about every 2 s holds the RTP time that plays at a PTP time in nanoseconds, the RTP time that macOS sends at that moment (1.75 s later), and the PTP clock ID. Through air2cast (ALAC to Opus) a system-audio tone played with 0 of 1900 windows with a dip. macOS ends the stream when the sound stops and drops the 1.75 s of audio that has not played yet.
+- H10 (Music on macOS 27, air2cast on a Pi): the anchor is the sender's time of the play or switch command, and the new audio starts 300 ms after it (`startupDelay 0.300000` in the sender's log). The anchor reaches the receiver 1 ms to 70 ms after its time. The Chromecast path needs about 275 ms, so a late anchor costs the first frames of a track: 0, 3 and 0 frames in three switches.
+- H17: partly decided. In a group of the Mac's own speakers and two air2cast speakers, Music gives each receiver the same anchor on one PTP timeline, with no offset per receiver (`frontToRearOffsetMs = 0`). The Mac removes its own output latency (13 ms) itself. air2cast removes the Chromecast output delay in the same way, so it adds no latency. The error that remains between receivers is the session offset and the drift (see Open decisions). Not recorded yet.
 - H8: true, 14 ms. Tested with a second Cast connection. The Google Home app is not tested yet.
 - H14: partly decided. When another Cast app replaces the mirroring app, or the app stops, `RECEIVER_STATUS` shows it at once. air2cast then closes the sender's connection: 49 ms after the other app's `LAUNCH`. The Google Home app and the sender's display are not tested yet.
 
